@@ -24,7 +24,7 @@ ruff check .
 ruff format --check .
 ```
 
-Target: Python 3.10+, line length 120.
+Target: Python 3.11+, line length 120.
 
 ## Pull Requests
 

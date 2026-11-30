@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Security dependency updates (1.3.0)
+- Require filelock 4.2.1 or newer and dnspython 2.9.2 or newer to resolve 19 dependency security advisories. These minimums apply to plugin installations as well as the workspace lockfile.
+- Require lxml-html-clean 0.4.5 or newer to fix the namespaced URL sanitization vulnerability found by the full dependency audit.
+- Raise the minimum supported Python version to 3.11, as both patched dependencies require it, and update the CI matrix and installation documentation.
+
 ### Brave quota accounting (1.2.2)
 - Read rate-limit response headers case-insensitively and avoid adding a second local use after synchronizing server usage.
 - Count successful Brave LLM Context calls when quota headers are unavailable, including responses removed by domain filters.
