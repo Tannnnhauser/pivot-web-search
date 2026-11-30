@@ -2,7 +2,7 @@
 
 > Resilient multi-provider web search and page extraction for MCP hosts, the command line, and host adapters.
 
-[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-green.svg)](LICENSE)
 [![Tests: 358](https://img.shields.io/badge/tests-358%20offline-brightgreen.svg)]()
 
