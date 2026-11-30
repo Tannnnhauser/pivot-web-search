@@ -2,9 +2,12 @@
 
 import asyncio
 
+import httpx
 import pytest
 
+from pivot_web_search_mcp import quota
 from pivot_web_search_mcp.providers import SearchProvider, SearchResult
+from pivot_web_search_mcp.providers.adapters import BraveProvider
 from pivot_web_search_mcp.search_service import (
     SearchRequest,
     SearchService,
@@ -145,3 +148,107 @@ async def test_include_content_success_and_downgrade(monkeypatch):
     response = await service.search(SearchRequest(query="q", include_content=True))
     assert response.content_included is False
     assert response.content_downgrade_reason == "Brave LLM Context unavailable"
+
+
+@pytest.mark.parametrize("mode", ["normal", "super"])
+@pytest.mark.parametrize("name", ["brave", "brave-custom"])
+@pytest.mark.parametrize("with_headers", [False, True])
+async def test_brave_web_accounts_once_from_real_http_headers(monkeypatch, mode, name, with_headers):
+    monkeypatch.setenv("BRAVE_API_KEY", "test-key")
+    headers = {
+        "X-RateLimit-Limit": "1, 2000",
+        "X-RateLimit-Remaining": "0, 1500",
+        "X-RateLimit-Reset": "1, 3600",
+    } if with_headers else {}
+
+    async def response(*args, **kwargs):
+        return httpx.Response(200, headers=headers, json={
+            "web": {"results": [
+                {"url": "https://one.example", "description": "routing test"},
+                {"url": "https://two.example", "description": "routing test"},
+            ]},
+        })
+
+    monkeypatch.setattr("pivot_web_search_mcp.backends._open_with_fallback", response)
+    service = SearchService(FakeRegistry([BraveProvider(name)]))
+    await service.search(SearchRequest(query="routing test", mode=mode))
+    usage = quota.load_quota()[name]
+    assert usage["used"] == (500 if with_headers else 1)
+    if with_headers:
+        assert usage["limit"] == 2000
+        assert usage["remaining"] == 1500
+        assert usage["reset_at"] is not None
+        assert usage["source"] == "header"
+    if name != "brave":
+        assert "brave" not in quota.load_quota()
+
+
+@pytest.mark.parametrize("with_headers", [False, True])
+@pytest.mark.parametrize("filtered_out", [False, True])
+async def test_brave_content_accounts_once_even_when_filtered(monkeypatch, with_headers, filtered_out):
+    monkeypatch.setenv("BRAVE_API_KEY", "test-key")
+    headers = {
+        "X-RateLimit-Limit": "1, 2000",
+        "X-RateLimit-Remaining": "0, 1500",
+    } if with_headers else {}
+
+    async def response(*args, **kwargs):
+        return httpx.Response(200, headers=headers, json={
+            "grounding": {"generic": [
+                {"url": "https://page.example", "title": "Page", "snippets": ["content"]},
+            ]},
+        })
+
+    monkeypatch.setattr("pivot_web_search_mcp.backends._open_with_fallback", response)
+    fallback = FakeProvider("tavily", results=[result("https://allowed.example")])
+    service = SearchService(FakeRegistry([fallback]))
+    response = await service.search(SearchRequest(
+        query="routing test", include_content=True,
+        allowed_domains=["allowed.example"] if filtered_out else None,
+    ))
+    assert response.content_included is not filtered_out
+    assert quota.load_quota()["brave"]["used"] == (500 if with_headers else 1)
+
+
+async def test_failed_brave_content_does_not_increment_usage(monkeypatch):
+    async def unavailable(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr("pivot_web_search_mcp.search_service.search_brave_llm_context", unavailable)
+    fallback = FakeProvider(results=[result(), result("https://two.example")])
+    service = SearchService(FakeRegistry([fallback]))
+    await service.search(SearchRequest(query="q", include_content=True))
+    assert "brave" not in quota.load_quota()
+
+
+@pytest.mark.parametrize("include_content", [False, True])
+async def test_brave_payment_error_syncs_quota_and_skips_repeated_requests(monkeypatch, include_content):
+    monkeypatch.setenv("BRAVE_API_KEY", "test-key")
+    calls = []
+
+    async def payment_required(method, url, **kwargs):
+        calls.append(url)
+        response = httpx.Response(402, request=httpx.Request(method, url), headers={
+            "X-RateLimit-Limit": "50, 0",
+            "X-RateLimit-Remaining": "49, 0",
+            "X-RateLimit-Reset": "1, 3600",
+        }, json={"error": {"code": "USAGE_LIMIT_EXCEEDED"}})
+        response.raise_for_status()
+
+    monkeypatch.setattr("pivot_web_search_mcp.backends._open_with_fallback", payment_required)
+    providers = [] if include_content else [BraveProvider("brave")]
+    if include_content:
+        providers.append(FakeProvider(results=[result(), result("https://two.example")]))
+    service = SearchService(FakeRegistry(providers))
+    for _ in range(2):
+        request = SearchRequest(query="routing test", include_content=include_content)
+        if include_content:
+            response = await service.search(request)
+            assert response.provider == "fake"
+        else:
+            with pytest.raises(SearchServiceError):
+                await service.search(request)
+    assert len(calls) == 1
+    assert quota.is_exhausted("brave")
+    assert quota.would_exhaust_on_next_use("brave")
+    assert quota.retry_after_seconds("brave") > 3500

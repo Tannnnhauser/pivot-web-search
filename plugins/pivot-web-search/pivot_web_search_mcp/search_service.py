@@ -8,6 +8,8 @@ import urllib.parse
 from dataclasses import dataclass
 from typing import Literal
 
+import httpx
+
 from . import quota as _quota
 from .backends import search_brave_llm_context
 from .providers import ProviderRegistry
@@ -220,21 +222,28 @@ class SearchService:
             return None, None
         if search_kwargs.get("news"):
             return None, "include_content not supported in news mode"
+        if _quota.is_exhausted("brave"):
+            return None, "Brave quota exhausted"
 
         freshness = {"d": "pd", "w": "pw", "m": "pm", "y": "py"}.get(search_kwargs.get("timelimit", ""))
-        llm_result = await search_brave_llm_context(
-            request.query,
-            max_results=request.max_results,
-            max_tokens=request.max_content_tokens,
-            freshness=freshness,
-        )
+        try:
+            llm_result = await search_brave_llm_context(
+                request.query,
+                max_results=request.max_results,
+                max_tokens=request.max_content_tokens,
+                freshness=freshness,
+            )
+        except httpx.HTTPStatusError as exc:
+            _quota.update_from_brave_headers(exc.response.headers)
+            _quota.mark_rate_limited("brave", exc.response.headers.get("Retry-After"))
+            llm_result = None
         if not llm_result:
             self.breaker.record_failure("brave")
             return None, "Brave LLM Context unavailable"
 
         results, response_headers = llm_result
-        if response_headers:
-            _quota.update_from_brave_headers(response_headers)
+        if not _quota.update_from_brave_headers(response_headers):
+            _quota.record_usage("brave")
         results = filter_by_domains(results, request.allowed_domains, request.blocked_domains)
         self.breaker.record_success("brave")
         if not results:

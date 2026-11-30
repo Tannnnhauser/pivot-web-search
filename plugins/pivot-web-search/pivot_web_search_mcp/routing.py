@@ -519,7 +519,8 @@ async def attempt_single(
     if result is not None:
         call_counter.increment(p.name)
         breaker.record_success(p.name)
-        _quota.record_usage(p.name)
+        if not result.usage_recorded:
+            _quota.record_usage(p.name)
         return AttemptResult(provider_name=p.name, result=result)
     else:
         breaker.record_failure(p.name)
@@ -677,7 +678,8 @@ async def execute_super_search(
         p = c.provider
         if sr and sr.results:
             results_by_provider[p.name] = sr.results
-            _quota.record_usage(p.name)
+            if not sr.usage_recorded:
+                _quota.record_usage(p.name)
             breaker.record_success(p.name)
             call_counter.increment(p.name)
             log(f"super: {p.name} returned {len(sr.results)} results")

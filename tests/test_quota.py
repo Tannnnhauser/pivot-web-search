@@ -105,6 +105,39 @@ class TestBraveHeaders:
         data = quota.load_quota()
         assert data["brave"]["reset_at"] is None
 
+    def test_zero_limit_exhaustion_expires_at_server_reset(self):
+        from datetime import datetime, timedelta
+
+        quota.update_from_brave_headers({
+            "x-ratelimit-remaining": "49, 0",
+            "x-ratelimit-limit": "50, 0",
+            "x-ratelimit-reset": "1, 3600",
+        })
+        assert quota.is_exhausted("brave")
+
+        class AfterReset(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.now(tz) + timedelta(hours=2)
+
+        with patch.object(quota, "datetime", AfterReset):
+            quota._quota_cache = None
+            assert not quota.is_exhausted("brave")
+
+    def test_refreshed_remaining_quota_clears_exhaustion(self):
+        quota.update_from_brave_headers({
+            "x-ratelimit-remaining": "49, 0",
+            "x-ratelimit-limit": "50, 0",
+            "x-ratelimit-reset": "1, 3600",
+        })
+        assert quota.is_exhausted("brave")
+        quota.update_from_brave_headers({
+            "x-ratelimit-remaining": "49, 1000",
+            "x-ratelimit-limit": "50, 2000",
+            "x-ratelimit-reset": "1, 3600",
+        })
+        assert not quota.is_exhausted("brave")
+
 
 class TestRollingReset:
     def test_rolling_resets_after_reset_at(self):

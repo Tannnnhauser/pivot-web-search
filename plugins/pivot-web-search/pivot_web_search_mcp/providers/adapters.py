@@ -82,12 +82,16 @@ class BraveProvider(SearchProvider):
         return _load_env_key(env_var)
 
     async def search(self, query, max_results=5, **kwargs):
-        rv = await search_brave(query, max_results)
+        try:
+            rv = await search_brave(query, max_results)
+        except httpx.HTTPStatusError as exc:
+            quota.update_from_brave_headers(exc.response.headers, provider_name=self.name)
+            raise
         if rv is None:
             return None
         results, resp_headers = rv
-        quota.update_from_brave_headers(resp_headers)
-        return SearchResult(results=results, provider=self.name)
+        usage_recorded = quota.update_from_brave_headers(resp_headers, provider_name=self.name)
+        return SearchResult(results=results, provider=self.name, usage_recorded=usage_recorded)
 
     async def health_check(self):
         key = self._get_key()

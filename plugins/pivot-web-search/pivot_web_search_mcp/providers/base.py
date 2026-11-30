@@ -13,6 +13,8 @@ class SearchResult:
     results: list = field(default_factory=list)
     provider: str = ""
     answer: str | None = None
+    # A provider may already have synchronized usage from response headers.
+    usage_recorded: bool = False
 
 
 class SearchProvider:

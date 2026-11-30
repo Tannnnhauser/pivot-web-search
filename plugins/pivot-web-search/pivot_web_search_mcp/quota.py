@@ -194,32 +194,36 @@ def record_usage(provider_name):
             log(f"WARN {provider_name} quota at {new_pct:.0f}% ({new_used}/{limit})")
 
 
-def update_from_brave_headers(headers):
+def update_from_brave_headers(headers, provider_name="brave") -> bool:
     """Parse Brave X-RateLimit-* headers and update quota state.
 
     Brave returns comma-separated values: per-second, per-month.
     We only care about the monthly values (second item).
     Also parses X-RateLimit-Reset for the rolling 30-day window reset time.
+    Returns whether usage for this response was synchronized, so callers
+    can fall back to local counting without counting the same request twice.
     """
     global _quota_cache
-    remaining_raw = headers.get("X-RateLimit-Remaining", "")
-    limit_raw = headers.get("X-RateLimit-Limit", "")
+    # Backends return plain dicts from httpx.Headers, whose keys are lowercase.
+    headers = {key.lower(): value for key, value in headers.items()}
+    remaining_raw = headers.get("x-ratelimit-remaining", "")
+    limit_raw = headers.get("x-ratelimit-limit", "")
 
     try:
         remaining_parts = [int(x.strip()) for x in remaining_raw.split(",") if x.strip()]
         limit_parts = [int(x.strip()) for x in limit_raw.split(",") if x.strip()]
     except (ValueError, AttributeError):
-        return
+        return False
 
     if len(remaining_parts) < 2 or len(limit_parts) < 2:
-        return
+        return False
 
     monthly_remaining = remaining_parts[1]
     monthly_limit = limit_parts[1]
     monthly_used = monthly_limit - monthly_remaining
 
     reset_at = None
-    reset_raw = headers.get("X-RateLimit-Reset", "")
+    reset_raw = headers.get("x-ratelimit-reset", "")
     try:
         reset_parts = [int(x.strip()) for x in reset_raw.split(",") if x.strip()]
         if len(reset_parts) >= 2:
@@ -229,9 +233,9 @@ def update_from_brave_headers(headers):
         pass
 
     data = _read_file()
-    if "brave" not in data:
-        data["brave"] = {}
-    data["brave"].update({
+    if provider_name not in data:
+        data[provider_name] = {}
+    data[provider_name].update({
         "period": "rolling",
         "used": max(monthly_used, 0),
         "limit": monthly_limit,
@@ -240,12 +244,19 @@ def update_from_brave_headers(headers):
         "last_synced": datetime.now(timezone.utc).isoformat(),
         "reset_at": reset_at,
     })
+    # Brave can report a zero monthly limit on 402 responses. Generic local
+    # limits use zero for "unconfigured", so retain an explicit deadline.
+    if monthly_remaining <= 0 and reset_at is not None:
+        data[provider_name]["exhausted_until"] = reset_at
+    elif monthly_remaining > 0:
+        data[provider_name].pop("exhausted_until", None)
     try:
         _write_file(data)
     except OSError as e:
         log(f"quota write failed (brave headers): {e}")
-        return
+        return False
     _quota_cache = None
+    return True
 
 
 async def sync_tavily_usage(api_key=None):

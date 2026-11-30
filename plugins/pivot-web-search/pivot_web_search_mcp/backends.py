@@ -166,7 +166,7 @@ async def search_brave(query, max_results=5):
         return (results, resp_headers) if results else None
     except httpx.HTTPStatusError as e:
         log(f"Brave failed: {e}")
-        if e.response is not None and e.response.status_code == 429:
+        if e.response is not None and e.response.status_code in (402, 429):
             raise
         return None
     except Exception as e:
@@ -228,6 +228,11 @@ async def search_brave_llm_context(query, max_results=20, max_tokens=8192,
             })
 
         return (results, resp_headers) if results else None
+    except httpx.HTTPStatusError as e:
+        log(f"Brave LLM Context failed: {e}")
+        if e.response is not None and e.response.status_code in (402, 429):
+            raise
+        return None
     except Exception as e:
         log(f"Brave LLM Context failed: {e}")
         return None
