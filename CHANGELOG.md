@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Brave quota accounting (1.2.2)
+- Read rate-limit response headers case-insensitively and avoid adding a second local use after synchronizing server usage.
+- Count successful Brave LLM Context calls when quota headers are unavailable, including responses removed by domain filters.
+- Synchronize quota headers on Brave billing/rate-limit errors and skip exhausted providers until the reported reset time, including zero-limit plans.
+
 ### Dependency maintenance
 - Allow filelock 4.x and align the Claude Code plugin, Codex plugin, and Python package at 1.2.1 so plugin updates pick up the new dependency range.
 
