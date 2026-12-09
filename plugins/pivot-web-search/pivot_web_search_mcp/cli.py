@@ -32,8 +32,8 @@ async def _async_main():
     search.add_argument("--days", type=int, help="Limit news to recent N days")
     search.add_argument("--include-domains", nargs="+", help="Domain allowlist")
     search.add_argument("--exclude-domains", nargs="+", help="Domain blocklist")
-    search.add_argument("--include-content", action="store_true", help="Return pre-extracted page content")
-    search.add_argument("--max-content-tokens", type=int, default=8192, help="Content token budget")
+    search.add_argument("--include-content", action="store_true", help="Return budgeted page excerpts with results")
+    search.add_argument("--max-content-tokens", type=int, default=4096, help="Content token budget")
     search.add_argument("--format", default="md", choices=["json", "md"])
     search.add_argument("--provider", default="auto", help="Configured provider name or auto")
     search.add_argument("--super", action="store_true", help="Query all providers in parallel")
@@ -44,7 +44,7 @@ async def _async_main():
         help="Fetch and extract full page content; extract is a compatibility alias",
     )
     fetch.add_argument("urls", nargs="+", help="URLs to fetch and extract")
-    fetch.add_argument("--query", help="Optional relevance query for fallback renderers")
+    fetch.add_argument("--query", help="Focus extraction on sections relevant to this query")
     fetch.add_argument("--max-chars", type=int, help="Maximum extracted characters per URL")
     fetch.add_argument("--format", default="json", choices=["json", "md"])
 

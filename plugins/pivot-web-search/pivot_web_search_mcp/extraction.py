@@ -136,7 +136,7 @@ def _extract_nextjs_data(html):
             data = json.loads(match.group(1))
             props = data.get("props", {}).get("pageProps", {})
             if props:
-                text = json.dumps(props, indent=2, ensure_ascii=False)
+                text = json.dumps(props, ensure_ascii=False, separators=(",", ":"))
                 return f"[Extracted from __NEXT_DATA__]\n\n{text}"
         except json.JSONDecodeError:
             pass

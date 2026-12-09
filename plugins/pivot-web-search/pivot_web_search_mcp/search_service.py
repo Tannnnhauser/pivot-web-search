@@ -12,6 +12,8 @@ import httpx
 
 from . import quota as _quota
 from .backends import search_brave_llm_context
+from .fetch_service import FetchRequest, FetchService, FetchServiceError
+from .logging import log
 from .providers import ProviderRegistry
 from .routing import (
     CircuitBreaker,
@@ -51,7 +53,7 @@ class SearchRequest:
     topic: str = "general"
     days: int | None = None
     include_content: bool = False
-    max_content_tokens: int = 8192
+    max_content_tokens: int = 4096
     region: str = "wt-wt"
 
 
@@ -110,14 +112,21 @@ def filter_by_domains(results: list[dict], allowed_domains, blocked_domains) -> 
 class SearchService:
     """Single authoritative search orchestrator shared by every interface."""
 
-    def __init__(self, registry: ProviderRegistry | None = None, breaker: CircuitBreaker | None = None):
+    _MAX_INLINE_FETCH_URLS = 3
+
+    def __init__(
+        self,
+        registry: ProviderRegistry | None = None,
+        breaker: CircuitBreaker | None = None,
+        fetch_service: FetchService | None = None,
+    ):
         if registry is None:
             registry = ProviderRegistry()
             registry.load()
         self.registry = registry
         self.breaker = breaker or CircuitBreaker()
+        self.fetch_service = fetch_service or FetchService()
         self._configure_quota()
-
     @staticmethod
     def _configure_quota() -> None:
         raw_limit = os.environ.get("PIVOT_WEB_SEARCH_GEMINI_QUOTA", "").strip()
@@ -178,6 +187,11 @@ class SearchService:
         if result is None or isinstance(result, FailureInfo) or not result.results:
             failures = result.failures if isinstance(result, FailureInfo) else []
             raise SearchServiceError("SEARCH_FAILED", "All providers failed", failures=failures)
+
+        if request.include_content:
+            enriched = await self._enrich_with_local_fetch(request, result)
+            if enriched is not None:
+                return enriched
 
         return SearchResponse(
             query=request.query,
@@ -254,3 +268,50 @@ class SearchService:
             provider="brave-llm-context",
             content_included=True,
         ), None
+
+    async def _enrich_with_local_fetch(self, request: SearchRequest, search_result) -> SearchResponse | None:
+        urls: list[str] = []
+        seen: set[str] = set()
+        for item in search_result.results:
+            url = (item.get("url") or "").strip()
+            if url.startswith(("http://", "https://")) and url not in seen:
+                seen.add(url)
+                urls.append(url)
+                if len(urls) >= self._MAX_INLINE_FETCH_URLS:
+                    break
+        if not urls:
+            return None
+
+        total_chars = max(1500, min(request.max_content_tokens * 4, 48_000))
+        per_url_chars = max(500, total_chars // len(urls))
+        try:
+            fetch_response = await self.fetch_service.fetch(
+                FetchRequest(urls=urls, query=request.query, max_chars=per_url_chars)
+            )
+        except (FetchServiceError, Exception) as exc:
+            log(f"local include_content fetch failed: {exc}")
+            return None
+
+        extracted_by_url = {
+            item.url: item.content for item in fetch_response.items if item.content is not None
+        }
+        if not extracted_by_url:
+            return None
+
+        enriched_results: list[dict] = []
+        for item in search_result.results:
+            url = (item.get("url") or "").strip()
+            normalized_https = ("https" + url[4:]) if url.startswith("http://") else url
+            excerpt = extracted_by_url.get(url) or extracted_by_url.get(normalized_https)
+            if excerpt:
+                enriched_results.append({**item, "snippets": [excerpt]})
+            else:
+                enriched_results.append(dict(item))
+
+        return SearchResponse(
+            query=request.query,
+            results=enriched_results,
+            provider=f"{search_result.provider}+fetch",
+            answer=search_result.answer,
+            content_included=True,
+        )

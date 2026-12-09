@@ -129,27 +129,60 @@ async def test_cancellation_propagates():
         await task
 
 
-async def test_include_content_success_and_downgrade(monkeypatch):
+class _EmptyFetchService:
+    async def fetch(self, request):
+        from pivot_web_search_mcp.fetch_service import FetchItem, FetchResponse
+
+        return FetchResponse([FetchItem(url=u, error="empty") for u in request.urls])
+
+
+class _StubFetchService:
+    def __init__(self, contents: dict[str, str]):
+        self.contents = contents
+        self.requests = []
+
+    async def fetch(self, request):
+        from pivot_web_search_mcp.fetch_service import FetchItem, FetchResponse
+
+        self.requests.append(request)
+        return FetchResponse([
+            FetchItem(url=u, content=self.contents[u]) if u in self.contents else FetchItem(url=u, error="miss")
+            for u in request.urls
+        ])
+
+
+async def test_include_content_success_local_fallback_and_downgrade(monkeypatch):
     async def content_success(*args, **kwargs):
         return ([{"title": "Page", "url": "https://page.example", "snippets": ["full chunk"]}], {})
 
     monkeypatch.setattr("pivot_web_search_mcp.search_service.search_brave_llm_context", content_success)
-    service = SearchService(FakeRegistry([]))
+    service = SearchService(FakeRegistry([]), fetch_service=_EmptyFetchService())
     response = await service.search(SearchRequest(query="q", include_content=True))
     assert response.content_included is True
+    assert response.provider == "brave-llm-context"
     assert response.results[0]["snippets"] == ["full chunk"]
 
     async def unavailable(*args, **kwargs):
         return None
 
-    fallback = FakeProvider(results=[result(), result("https://two.example")])
+    fallback = FakeProvider(results=[result("https://one.example"), result("https://two.example")])
     monkeypatch.setattr("pivot_web_search_mcp.search_service.search_brave_llm_context", unavailable)
-    service = SearchService(FakeRegistry([fallback]))
+
+    # Provider-agnostic local fetch fallback when Brave LLM Context is unavailable
+    stub_fetch = _StubFetchService({"https://one.example": "focused page excerpt"})
+    service = SearchService(FakeRegistry([fallback]), fetch_service=stub_fetch)
+    response = await service.search(SearchRequest(query="q", include_content=True, max_content_tokens=1000))
+    assert response.content_included is True
+    assert response.provider == "fake+fetch"
+    assert response.results[0]["snippets"] == ["focused page excerpt"]
+    assert stub_fetch.requests[0].query == "q"
+    assert stub_fetch.requests[0].max_chars <= 2000
+
+    # Downgrades cleanly to snippets-only when local fetch also returns nothing
+    service = SearchService(FakeRegistry([fallback]), fetch_service=_EmptyFetchService())
     response = await service.search(SearchRequest(query="q", include_content=True))
     assert response.content_included is False
     assert response.content_downgrade_reason == "Brave LLM Context unavailable"
-
-
 @pytest.mark.parametrize("mode", ["normal", "super"])
 @pytest.mark.parametrize("name", ["brave", "brave-custom"])
 @pytest.mark.parametrize("with_headers", [False, True])
@@ -201,7 +234,7 @@ async def test_brave_content_accounts_once_even_when_filtered(monkeypatch, with_
 
     monkeypatch.setattr("pivot_web_search_mcp.backends._open_with_fallback", response)
     fallback = FakeProvider("tavily", results=[result("https://allowed.example")])
-    service = SearchService(FakeRegistry([fallback]))
+    service = SearchService(FakeRegistry([fallback]), fetch_service=_EmptyFetchService())
     response = await service.search(SearchRequest(
         query="routing test", include_content=True,
         allowed_domains=["allowed.example"] if filtered_out else None,
@@ -216,7 +249,7 @@ async def test_failed_brave_content_does_not_increment_usage(monkeypatch):
 
     monkeypatch.setattr("pivot_web_search_mcp.search_service.search_brave_llm_context", unavailable)
     fallback = FakeProvider(results=[result(), result("https://two.example")])
-    service = SearchService(FakeRegistry([fallback]))
+    service = SearchService(FakeRegistry([fallback]), fetch_service=_EmptyFetchService())
     await service.search(SearchRequest(query="q", include_content=True))
     assert "brave" not in quota.load_quota()
 
@@ -239,7 +272,7 @@ async def test_brave_payment_error_syncs_quota_and_skips_repeated_requests(monke
     providers = [] if include_content else [BraveProvider("brave")]
     if include_content:
         providers.append(FakeProvider(results=[result(), result("https://two.example")]))
-    service = SearchService(FakeRegistry(providers))
+    service = SearchService(FakeRegistry(providers), fetch_service=_EmptyFetchService())
     for _ in range(2):
         request = SearchRequest(query="routing test", include_content=include_content)
         if include_content:

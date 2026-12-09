@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Token efficiency and prompt-cache stability (1.4.0)
+- Keep MCP server instructions strictly static (`SERVER_INSTRUCTIONS`), disable FastMCP's startup banner, and serialize error/status JSON compactly so host KV prompt caches stay stable across reloads and sessions.
+- Remove the duplicate trailing `Sources:` list from Markdown search output and cap individual snippets at 320 characters.
+- Lower default `WebFetch` `max_chars` from `100,000` to `16,000`, add local query-focused section extraction (English and CJK), and list remaining section headings on truncation for progressive disclosure.
+- Streamline the `WebSearch` MCP tool schema from 14 to 8 orthogonal parameters (power-user flags remain on the CLI) and move config inspection from a model-visible tool to the `pivot://config/status` MCP resource.
+- Generalize `include_content=true` beyond Brave LLM Context: when Brave is unavailable or exhausted, concurrently fetch and query-focus top search results locally within the token budget (default `4096` tokens).
+
 ### Security dependency updates (1.3.0)
 - Require filelock 4.2.1 or newer and dnspython 2.9.2 or newer to resolve 19 dependency security advisories. These minimums apply to plugin installations as well as the workspace lockfile.
 - Require lxml-html-clean 0.4.5 or newer to fix the namespaced URL sanitization vulnerability found by the full dependency audit.

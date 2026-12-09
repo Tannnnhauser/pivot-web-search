@@ -155,3 +155,48 @@ async def test_fetch_success_reports_input_url_not_final_url():
 async def test_fetch_rejects_invalid_request(fetch_request, message):
     with pytest.raises(FetchServiceError, match=message):
         await FetchService().fetch(fetch_request)
+
+
+def test_focus_content_for_query_extracts_relevant_sections_and_remaining_headings():
+    from pivot_web_search_mcp.fetch_service import focus_content_for_query
+
+    doc = (
+        "# Overview\n\n"
+        + ("Intro boilerplate text. " * 25)
+        + "\n\n## Authentication\n\n"
+        + ("OAuth setup details. " * 25)
+        + "\n\n## Rate Limits\n\n"
+        + "The API returns X-RateLimit-Remaining and Retry-After headers on 429 responses."
+        + "\n\n## Changelog\n\n"
+        + ("Old release notes. " * 25)
+    )
+    focused, truncated, remaining = focus_content_for_query(doc, "RateLimit Retry-After headers", max_chars=260)
+    assert truncated is True
+    assert len(focused) <= 260
+    assert "X-RateLimit-Remaining" in focused
+    assert "Rate Limits" in focused
+    assert any("Overview" in h or "Authentication" in h or "Changelog" in h for h in remaining)
+
+
+def test_focus_content_for_query_supports_cjk_queries():
+    from pivot_web_search_mcp.fetch_service import focus_content_for_query
+
+    doc = (
+        "# 简介\n\n"
+        + ("这是无关的介绍内容。" * 30)
+        + "\n\n## 代理配置\n\n"
+        + "支持多代理故障转移和自动回退直连。"
+    )
+    focused, truncated, _ = focus_content_for_query(doc, "代理故障转移", max_chars=120)
+    assert truncated is True
+    assert "故障转移" in focused
+
+
+def test_focus_content_without_query_lists_remaining_headings():
+    from pivot_web_search_mcp.fetch_service import focus_content_for_query
+
+    doc = "# Intro\n\n" + ("hello " * 40) + "\n\n## Pricing\n\nCost details.\n\n## FAQ\n\nQuestions."
+    clipped, truncated, remaining = focus_content_for_query(doc, None, max_chars=100)
+    assert truncated is True
+    assert len(clipped) == 100
+    assert remaining == ("Pricing", "FAQ")

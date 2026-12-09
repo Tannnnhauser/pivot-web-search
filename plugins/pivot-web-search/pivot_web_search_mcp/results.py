@@ -50,6 +50,16 @@ def dedup_and_rank(results_by_provider, max_results):
     return merged, providers_used
 
 
+MAX_SNIPPET_CHARS = 320
+
+
+def _truncate_snippet(text: str, max_chars: int = MAX_SNIPPET_CHARS) -> str:
+    cleaned = " ".join((text or "").split())
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max_chars - 1].rstrip() + "…"
+
+
 def to_markdown(results, query, answer=None, provider=None, content_downgrade_reason=None):
     lines = []
     if provider:
@@ -64,18 +74,11 @@ def to_markdown(results, query, answer=None, provider=None, content_downgrade_re
     for i, r in enumerate(results, 1):
         title = (r.get("title") or "").strip() or r.get("url") or "(no title)"
         url = r.get("url", "")
-        snippet = (r.get("snippet") or "").strip()
+        snippet = _truncate_snippet(r.get("snippet") or "")
         lines.append(f"{i}. {title}")
         if url:
             lines.append(f"   {url}")
         if snippet:
             lines.append(f"   {snippet}")
-        lines.append("")
-    # Append sources section for easy citation
-    source_links = [f"- [{(r.get('title') or r.get('url', ''))[:60]}]({r.get('url', '')})"
-                    for r in results if r.get("url")]
-    if source_links:
-        lines.append("Sources:")
-        lines.extend(source_links)
         lines.append("")
     return "\n".join(lines).strip() + "\n"

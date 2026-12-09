@@ -16,7 +16,7 @@ from mcp.client.stdio import stdio_client
 
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parent.parent
 PLUGIN_ID = "pivot-web-search@pivot-web-search-plugin"
-EXPECTED_TOOLS = {"WebSearch", "WebFetch", "WebSearchConfig"}
+EXPECTED_TOOLS = {"WebSearch", "WebFetch"}
 PROVIDER_KEY_ENV = {
     "TAVILY_API_KEY",
     "BRAVE_API_KEY",

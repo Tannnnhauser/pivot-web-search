@@ -87,12 +87,15 @@ class TestToMarkdown:
         assert "2. Other" in md
         assert "https://example.com" in md
 
-    def test_sources_section(self):
-        results = [{"title": "Example", "url": "https://example.com", "snippet": "text"}]
+    def test_no_duplicate_sources_tail_and_snippet_capped(self):
+        long_snippet = "word " * 120
+        results = [{"title": "Example", "url": "https://example.com", "snippet": long_snippet}]
         md = to_markdown(results, "query")
-        assert "Sources:" in md
-        assert "[Example](https://example.com)" in md
-
+        assert "Sources:" not in md
+        assert md.count("https://example.com") == 1
+        snippet_line = [line for line in md.splitlines() if "word" in line][0].strip()
+        assert len(snippet_line) <= 320
+        assert snippet_line.endswith("…")
     def test_with_answer(self):
         results = [{"title": "T", "url": "https://t.com", "snippet": "s"}]
         md = to_markdown(results, "query", answer="The answer is 42.")

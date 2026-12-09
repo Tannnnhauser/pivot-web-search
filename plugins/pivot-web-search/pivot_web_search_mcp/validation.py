@@ -11,7 +11,7 @@ import urllib.parse
 # ---------------------------------------------------------------------------
 
 MAX_FETCH_BYTES = 10 * 1024 * 1024  # 10 MB download cap
-MAX_CONTENT_CHARS = 100_000  # 100K chars markdown truncation
+MAX_CONTENT_CHARS = 16_000  # 16K chars default markdown truncation (~4K tokens)
 BINARY_CONTENT_TYPES = {"image/", "audio/", "video/", "application/octet-stream",
                         "application/pdf", "application/zip", "application/gzip"}
 

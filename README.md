@@ -75,7 +75,7 @@ The plugin prompts for configuration at install time:
 
 Providers are enabled automatically for whichever keys you supply; DDG is always on. Routing order and timeouts come from [smart defaults](#configuration) — the order you supply keys does not matter. Reconfigure anytime via `claude plugin configure pivot-web-search`.
 
-**Verify:** ask Claude Code to run `WebSearchConfig` with action `status` — you should see a provider health report.
+**Verify:** run `pivot-web-search config status` (or read MCP resource `pivot://config/status`) — you should see a provider health report.
 
 <details>
 <summary>Key resolution & macOS GUI caveat</summary>
@@ -161,12 +161,12 @@ pivot-web-search config status
 | `--days` | — | Limit news to recent N days |
 | `--include-domains` | — | Domain allowlist |
 | `--exclude-domains` | — | Domain blocklist |
-| `--include-content` | off | Return pre-extracted page content (Brave LLM Context) |
-| `--max-content-tokens` | `8192` | Token budget for `--include-content` |
+| `--include-content` | off | Return token-budgeted page excerpts (Brave LLM Context, or local fetch fallback for any provider) |
+| `--max-content-tokens` | `4096` | Token budget for `--include-content` |
 | `--region` | `wt-wt` | DDG region (CLI-only; no MCP equivalent) |
 | `--format` | `md` | `md` or `json` |
 
-**`fetch`** (alias `extract`): `--query` (relevance hint for JS renderers), `--max-chars` (per-URL truncation), `--format` (`json` default, or `md`).
+**`fetch`** (alias `extract`): `--query` (focuses local extraction on matching sections and hints fallback renderers), `--max-chars` (per-URL truncation, default `16000`), `--format` (`json` default, or `md`).
 
 **`config`**: positional action, `status` (default) or `reload`.
 
@@ -334,52 +334,43 @@ Controls WebFetch behavior including the JS rendering fallback:
 
 ```yaml
 js_renderer: none         # none (default), "playwright", or "tavily"
-max_chars: 100000         # content truncation limit
+max_chars: 16000          # default content truncation limit (~4K tokens)
 ```
 
 Set `js_renderer: playwright` for JavaScript-heavy sites (requires `uv sync --extra browser`).
 
 ## MCP Tool Reference
 
-Via MCP, tools are prefixed: `mcp__pivot-web-search__WebSearch`, `mcp__pivot-web-search__WebFetch`, `mcp__pivot-web-search__WebSearchConfig`.
+Via MCP, Pivot exposes **two** model-visible tools (`WebSearch`, `WebFetch`) with static, prompt-cache-safe instructions, plus one read-only MCP resource (`pivot://config/status`) for diagnostics without adding tool-schema token overhead on every turn.
 
 ### `WebSearch`
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `query` | str | *required* | Search query |
-| `provider` | str | `"auto"` | Force provider: `auto` / `ddg` / `tavily` / `brave` / `gemini` / `searxng`, or any registered name |
-| `super_mode` | bool | `false` | Query all providers in parallel |
 | `max_results` | int | `5` | 1–10 (1–20 in super mode) |
+| `timelimit` | `"d" \| "w" \| "m" \| "y"` | `null` | Recency filter |
+| `news` | bool | `null` | Search news instead of general web |
 | `allowed_domains` | list[str] | `null` | Only include results from these domains |
 | `blocked_domains` | list[str] | `null` | Exclude results from these domains |
-| `news` | bool | `false` | Search news instead of web |
-| `timelimit` | str | `null` | `d` / `w` / `m` / `y` |
-| `include_answer` | bool | `false` | AI-generated answer summary (Tavily) |
-| `include_content` | bool | `false` | Pre-extracted page content (Brave LLM Context) |
-| `max_content_tokens` | int | `8192` | Token budget when `include_content=true` (1024–32768) |
-| `search_depth` | str | `"basic"` | `basic` or `advanced` — advanced costs 2x credits (Tavily) |
-| `topic` | str | `"general"` | `general` or `news` (Tavily) |
-| `days` | int | `null` | Limit news to recent N days (Tavily) |
+| `super_mode` | bool | `false` | Query all providers in parallel for maximum coverage |
+| `include_content` | bool | `false` | Return token-budgeted page excerpts in one call (Brave LLM Context, or local query-focused fetch fallback for any provider) |
+
+Power-user flags (`--provider`, `--search-depth`, `--days`, `--include-answer`, `--max-content-tokens`) remain available on the `pivot-web-search` CLI.
 
 ### `WebFetch`
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `url` | str / list[str] | *required* | URL(s) to extract. HTTP auto-upgrades to HTTPS. Batch mode with multiple URLs. |
-| `query` | str | `null` | Optional relevance query for JS-fallback renderers |
-| `max_chars` | int | `null` | Truncate output to this many characters (default: 100,000) |
+| `query` | str | `null` | Focus local extraction on matching sections (and hint JS-fallback renderers) |
+| `max_chars` | int | `null` | Character limit per URL (default: 16,000; truncated responses list remaining headings when available) |
 
-**Behaviors:** 15-minute per-URL cache · binary-content detection & rejection · cross-host redirect safety (blocks before following) · SPA fallback (`__NEXT_DATA__` / RSC payload / `__NUXT_DATA__`).
+**Behaviors:** 15-minute per-URL cache · local query-focused section extraction · binary-content detection & rejection · cross-host redirect safety (blocks before following) · SPA fallback (`__NEXT_DATA__` / RSC payload / `__NUXT_DATA__`).
 
-### `WebSearchConfig`
+### MCP Resource: `pivot://config/status`
 
-| Parameter | Type | Default | Description |
-|---|---|---|---|
-| `action` | str | `"status"` | `status` — provider health, quota, config sources; `reload` — hot-reload YAML |
-
-`status` returns provider health, per-provider quota, and **config-source annotations** showing where each setting comes from (env var, YAML path, or built-in default).
-
+Read-only compact JSON snapshot of provider health, per-provider quota, proxy chain, and **config-source annotations** (env var, YAML path, or built-in default). Use `pivot-web-search config status|reload` on the CLI for terminal inspection or manual reload (YAML edits also hot-reload automatically via mtime).
 ## How Routing and Failover Works
 
 ```
@@ -426,7 +417,7 @@ CLI ────────┼─→ search / fetch / config services ─→ pr
 JSON bridge ┘                                                            (DDG/Tavily/Brave/Gemini/SearXNG/json_api/llm_search)
 ```
 
-- **`server.py`** — FastMCP adapter (the 3 MCP tools) · **`cli.py`** — CLI adapter · **`machine_bridge.py`** — host-neutral JSON adapter
+- **`server.py`** — FastMCP adapter (2 MCP tools + `pivot://config/status` resource) · **`cli.py`** — CLI adapter · **`machine_bridge.py`** — host-neutral JSON adapter
 - **`search_service.py` / `fetch_service.py` / `config_service.py`** — authoritative orchestration · **`presentation.py`** — Markdown/JSON projections
 - **`routing.py` / `quality_gate.py`** — priority-group routing, hedging, circuit breaker · **`backends.py` / `extraction.py` / `http_client.py`** — provider I/O, extraction, proxy failover
 - **`providers/`** — adapter base, 6 built-ins, mtime hot-reload registry · **`quota.py` / `config.py`** — cross-session quota, YAML hot-reload
@@ -452,7 +443,7 @@ For local Claude Code development: `claude --plugin-dir /path/to/pivot-web-searc
 
 **Enable debug logging** — set `PIVOT_WEB_SEARCH_DEBUG=1`; timestamped logs go to `~/.cache/pivot-web-search/server.log`.
 
-**No results from any provider** — run `WebSearchConfig` action `status` (or `pivot-web-search config status`) to check provider health and active config sources. Ensure at least one provider has a valid key (or DDG is reachable).
+**No results from any provider** — inspect MCP resource `pivot://config/status` or run `pivot-web-search config status` to check provider health and active config sources. Ensure at least one provider has a valid key (or DDG is reachable).
 
 **SSL certificate errors on macOS** — the plugin uses `certifi`; if errors persist: `uv sync --upgrade-package certifi`.
 

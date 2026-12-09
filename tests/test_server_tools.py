@@ -1,4 +1,4 @@
-"""MCP tool function tests — WebSearch, WebFetch, WebSearchConfig with mocked providers."""
+"""MCP tool function tests — WebSearch, WebFetch, and config resource with mocked providers."""
 
 import asyncio
 import json
@@ -22,9 +22,8 @@ class TestWebSearch:
         )
         result = await server.WebSearch("test query")
         assert "Example" in result
-        assert "Sources:" in result
-        assert "https://example.com" in result
-
+        assert "Sources:" not in result
+        assert result.count("https://example.com") == 1
     @patch.object(server._service, "search", new_callable=AsyncMock)
     async def test_all_providers_fail(self, mock_search):
         mock_search.side_effect = SearchServiceError("SEARCH_FAILED", "All providers failed")
@@ -79,7 +78,8 @@ class TestWebSearch:
         result = await server.WebSearch("test", include_content=True)
         assert "chunk1" in result
         assert "Page" in result
-
+        assert "Sources:" not in result
+        assert result.count("https://p.com") == 1
 
 class TestWebFetch:
     @patch.object(server._fetch_service, "fetch", new_callable=AsyncMock)
@@ -140,31 +140,20 @@ class TestWebFetch:
         assert "[Content truncated" in result
 
 
-class TestWebSearchConfig:
-    async def test_status_action(self):
-        result = await server.WebSearchConfig("status")
+class TestConfigStatusResource:
+    async def test_status_resource_returns_compact_json(self):
+        result = await server.config_status_resource()
+        assert "\n" not in result
         parsed = json.loads(result)
         assert parsed["action"] == "status"
         assert "providers" in parsed
         assert "proxies" in parsed
-
-    async def test_reload_action(self):
-        result = await server.WebSearchConfig("reload")
-        parsed = json.loads(result)
-        assert parsed["action"] == "reload"
-        assert "providers_loaded" in parsed
-
-    async def test_status_includes_config_sources(self):
-        result = await server.WebSearchConfig("status")
-        parsed = json.loads(result)
         assert "config_sources" in parsed
         sources = parsed["config_sources"]
         assert "providers" in sources
         assert "proxies" in sources
         assert "fetch" in sources
-        assert "source" in sources["providers"]
         assert sources["providers"]["source"] in ("yaml", "auto-detect")
-
 
 class TestStructuredErrors:
     @patch.object(server._service, "search", new_callable=AsyncMock)
@@ -178,6 +167,7 @@ class TestStructuredErrors:
             ],
         )
         result = await server.WebSearch("test query")
+        assert "\n" not in result
         parsed = json.loads(result)
         assert parsed["error"] == "All providers failed"
         assert len(parsed["provider_errors"]) == 2
@@ -340,7 +330,7 @@ class TestExplicitProviderFailure:
         provider = _SuperFakeProvider("tavily", raise_exc=RuntimeError("api down"))
         mock_get.return_value = provider
         with patch.object(server._breaker, "record_failure") as mock_fail:
-            result = await server.WebSearch("test", provider="tavily")
+            result = await server.WebSearch("test", allowed_domains=["example.com"])
             failed_names = [c.args[0] for c in mock_fail.call_args_list]
             assert "tavily" in failed_names
             parsed = json.loads(result)

@@ -162,7 +162,7 @@ def get_proxy_config_source():
 
 _DEFAULT_FETCH_CONFIG = {
     "js_renderer": "none",
-    "max_chars": 100_000,
+    "max_chars": 16_000,
     "empty_threshold": 200,
     "playwright": {"timeout": 30000, "wait_until": "networkidle"},
     "tavily": {"extract_depth": "advanced", "format": "markdown", "timeout": 30},

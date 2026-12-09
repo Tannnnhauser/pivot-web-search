@@ -1,6 +1,6 @@
 {
   "name": "pivot-web-search",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Resilient multi-provider web search and content extraction for coding agents.",
   "author": {
     "name": "Tannnnhauser",

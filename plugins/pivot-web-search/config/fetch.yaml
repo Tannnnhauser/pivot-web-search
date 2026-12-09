@@ -8,7 +8,7 @@
 
 fetch:
   js_renderer: none
-  max_chars: 100000
+  max_chars: 16000
   empty_threshold: 200
 
   playwright:

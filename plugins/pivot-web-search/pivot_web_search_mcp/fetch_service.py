@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from . import fetch as _fetch
@@ -9,6 +10,144 @@ from .config import load_fetch_config
 from .extraction import extract_trafilatura
 from .validation import MAX_CONTENT_CHARS, validate_url
 
+_HEADING_RE = re.compile(r"^#{1,3}\s+(.+)$", re.MULTILINE)
+_WORD_RE = re.compile(r"[a-z0-9_]{2,}")
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "from", "that", "this", "into", "about", "what",
+    "when", "where", "which", "how", "why", "who", "are", "was", "were", "have",
+    "has", "had", "not", "but", "you", "your", "can", "will", "all", "any",
+})
+
+
+def _extract_headings(text: str, limit: int = 6) -> tuple[str, ...]:
+    seen: list[str] = []
+    seen_lower: set[str] = set()
+    for match in _HEADING_RE.finditer(text):
+        heading = " ".join(match.group(1).strip().split())
+        if not heading:
+            continue
+        if len(heading) > 60:
+            heading = heading[:59].rstrip() + "…"
+        key = heading.lower()
+        if key not in seen_lower:
+            seen_lower.add(key)
+            seen.append(heading)
+            if len(seen) >= limit:
+                break
+    return tuple(seen)
+
+
+def _query_terms(query: str) -> list[str]:
+    lowered = query.lower()
+    terms: list[str] = []
+    seen: set[str] = set()
+    for word in _WORD_RE.findall(lowered):
+        if word not in _STOPWORDS and word not in seen:
+            seen.add(word)
+            terms.append(word)
+    for run in _CJK_RUN_RE.findall(lowered):
+        if len(run) == 1:
+            if run not in seen:
+                seen.add(run)
+                terms.append(run)
+        else:
+            for i in range(len(run) - 1):
+                gram = run[i : i + 2]
+                if gram not in seen:
+                    seen.add(gram)
+                    terms.append(gram)
+    return terms
+
+
+def _split_blocks(content: str) -> list[str]:
+    raw_blocks = [b.strip() for b in re.split(r"\n{2,}", content) if b.strip()]
+    merged: list[str] = []
+    i = 0
+    while i < len(raw_blocks):
+        block = raw_blocks[i]
+        if block.startswith("#") and "\n" not in block and i + 1 < len(raw_blocks):
+            merged.append(f"{block}\n\n{raw_blocks[i + 1]}")
+            i += 2
+        else:
+            merged.append(block)
+            i += 1
+    return merged
+
+
+def _clip_around_match(block: str, terms: list[str], max_chars: int) -> str:
+    lowered = block.lower()
+    first_pos = len(block)
+    for term in terms:
+        idx = lowered.find(term)
+        if 0 <= idx < first_pos:
+            first_pos = idx
+    if first_pos == len(block) or first_pos < max_chars // 2:
+        return block[:max_chars]
+    start = max(0, first_pos - max_chars // 3)
+    end = min(len(block), start + max_chars)
+    start = max(0, end - max_chars)
+    return block[start:end]
+
+
+def focus_content_for_query(
+    content: str,
+    query: str | None,
+    max_chars: int,
+) -> tuple[str, bool, tuple[str, ...]]:
+    """Trim content to ``max_chars``, preferring blocks matching ``query`` when provided."""
+    if len(content) <= max_chars:
+        return content, False, ()
+
+    terms = _query_terms(query) if query and query.strip() else []
+    blocks = _split_blocks(content) if terms else []
+    if terms and len(blocks) > 1:
+        scored: list[tuple[int, int, str]] = []
+        for idx, block in enumerate(blocks):
+            lowered = block.lower()
+            distinct = 0
+            hits = 0
+            for term in terms:
+                count = lowered.count(term)
+                if count:
+                    distinct += 1
+                    hits += min(count, 5)
+            if distinct == 0:
+                continue
+            heading_bonus = 2 if block.startswith("#") else 0
+            lead_bonus = 1 if idx == 0 else 0
+            score = distinct * 10 + hits + heading_bonus + lead_bonus
+            scored.append((score, idx, block))
+
+        if scored:
+            scored.sort(key=lambda item: (-item[0], item[1]))
+            selected: dict[int, str] = {}
+            used = 0
+            sep_budget = 7  # "\n\n...\n\n"
+            for _, idx, block in scored:
+                needed = len(block) + (sep_budget if selected else 0)
+                if used + needed <= max_chars:
+                    selected[idx] = block
+                    used += needed
+                elif not selected:
+                    selected[idx] = _clip_around_match(block, terms, max_chars)
+                    break
+
+            ordered_indices = sorted(selected)
+            parts: list[str] = []
+            prev_idx: int | None = None
+            for idx in ordered_indices:
+                if prev_idx is not None:
+                    parts.append("\n\n" if idx == prev_idx + 1 else "\n\n...\n\n")
+                parts.append(selected[idx])
+                prev_idx = idx
+            focused = "".join(parts)[:max_chars]
+            omitted_text = "\n\n".join(block for i, block in enumerate(blocks) if i not in selected)
+            return focused, True, _extract_headings(omitted_text)
+
+    clipped = content[:max_chars]
+    remaining = _extract_headings(content[max_chars:])
+    return clipped, True, remaining
 
 @dataclass(frozen=True)
 class FetchRequest:
@@ -37,7 +176,7 @@ class FetchItem:
     status_code: int | None = None
     final_url: str | None = None
     invalid: bool = False
-
+    remaining_headings: tuple[str, ...] = ()
 
 @dataclass(frozen=True)
 class FetchResponse:
@@ -115,9 +254,9 @@ class FetchService:
                 )
                 continue
 
-            truncated = len(content) > truncation_limit
-            if truncated:
-                content = content[:truncation_limit]
+            content, truncated, remaining_headings = focus_content_for_query(
+                content, request.query, truncation_limit
+            )
             items.append(
                 FetchItem(
                     url=url,
@@ -125,6 +264,7 @@ class FetchService:
                     truncated=truncated,
                     status_code=extracted_item.get("status_code") or 200,
                     final_url=extracted_item.get("final_url"),
+                    remaining_headings=remaining_headings,
                 )
             )
 

@@ -2,6 +2,7 @@
 """MCP tools exposed by the Pivot Web Search Claude Code plugin."""
 
 import json
+from typing import Literal
 
 from fastmcp import FastMCP
 
@@ -13,17 +14,17 @@ from .providers import ProviderRegistry
 from .routing import CircuitBreaker
 from .search_service import SearchRequest, SearchService, SearchServiceError
 
+# Static instructions — kept invariant across reloads/sessions to preserve host KV prompt cache.
+SERVER_INSTRUCTIONS = (
+    "Multi-provider web search with automatic failover and page extraction. "
+    "Use WebSearch for queries (set include_content=true for query-focused page excerpts in one call, "
+    "or super_mode=true for parallel multi-provider coverage) and WebFetch to read URLs. "
+    "Cite source URLs in your response."
+)
 
-def _build_instructions():
-    ordered = [provider.name for provider in _registry.get_ordered()]
-    chain = " → ".join(ordered) if ordered else "none configured"
-    return (
-        f"Web search with {len(ordered)}-provider failover ({chain}). "
-        "The server auto-selects providers, retries on poor results, and manages quota. "
-        "Use WebSearch for queries, WebFetch to extract full page content from URLs. "
-        "For critical queries needing maximum coverage, set super_mode=true. "
-        "Always cite the URLs from the Sources section in your response."
-    )
+
+def _compact_json(payload) -> str:
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
 _registry = ProviderRegistry()
@@ -34,12 +35,11 @@ log(
     f"({', '.join(provider.name for provider in _enabled) if _enabled else 'none'})"
 )
 
-mcp = FastMCP("pivot-web-search", instructions=_build_instructions())
+mcp = FastMCP("pivot-web-search", instructions=SERVER_INSTRUCTIONS)
 _breaker = CircuitBreaker()
-_service = SearchService(_registry, _breaker)
 _fetch_service = FetchService()
+_service = SearchService(_registry, _breaker, fetch_service=_fetch_service)
 _config_service = ConfigService(_registry, _breaker)
-
 
 def _build_failure_suggestions(failures):
     suggestions = []
@@ -51,44 +51,32 @@ def _build_failure_suggestions(failures):
     if "rate" in error_texts or "429" in error_texts or "quota" in error_texts or "circuit_open" in error_texts:
         suggestions.append("Provider rate-limited or in cooldown — wait and retry, or switch providers")
     if not suggestions:
-        suggestions.append("Run WebSearchConfig status to check provider health")
+        suggestions.append("Inspect pivot://config/status or run `pivot-web-search config status`")
     return suggestions
 
 
 @mcp.tool
 async def WebSearch(
     query: str,
+    max_results: int = 5,
+    timelimit: Literal["d", "w", "m", "y"] | None = None,
+    news: bool | None = None,
     allowed_domains: list[str] | None = None,
     blocked_domains: list[str] | None = None,
-    max_results: int = 5,
-    provider: str = "auto",
     super_mode: bool = False,
-    news: bool | None = None,
-    timelimit: str | None = None,
-    include_answer: bool = False,
-    search_depth: str = "basic",
-    topic: str = "general",
-    days: int | None = None,
     include_content: bool = False,
-    max_content_tokens: int = 8192,
 ) -> str:
-    """Search the web with quota-aware provider failover and smart defaults.
+    """Search the web with quota-aware multi-provider failover.
 
     Args:
-        query: The search query
+        query: Search query
+        max_results: Result count (1-10, or 1-20 with super_mode)
+        timelimit: Recency filter (d=day, w=week, m=month, y=year)
+        news: Search news instead of general web
         allowed_domains: Only include results from these domains
         blocked_domains: Exclude results from these domains
-        max_results: Maximum number of results (1-10, or 1-20 for super mode)
-        provider: Usually unnecessary. Force a configured provider by name
         super_mode: Query all providers in parallel for maximum coverage
-        news: Search news instead of the general web
-        timelimit: Time filter (d=day, w=week, m=month, y=year)
-        include_answer: Include an AI-generated answer when supported
-        search_depth: Provider search depth (basic or advanced)
-        topic: Provider topic (general or news)
-        days: Limit news to the most recent N days
-        include_content: Return extracted page content with results
-        max_content_tokens: Token budget for included content
+        include_content: Return token-budgeted page excerpts with results in one call
     """
     try:
         response = await _service.search(
@@ -97,33 +85,29 @@ async def WebSearch(
                 allowed_domains=allowed_domains,
                 blocked_domains=blocked_domains,
                 max_results=max_results,
-                provider=provider,
                 mode="super" if super_mode else "normal",
                 news=news,
                 timelimit=timelimit,
-                include_answer=include_answer,
-                search_depth=search_depth,
-                topic=topic,
-                days=days,
+                include_answer=super_mode,
+                search_depth="advanced" if super_mode else "basic",
+                topic="news" if news else "general",
                 include_content=include_content,
-                max_content_tokens=max_content_tokens,
             )
         )
         return format_search_markdown(response)
     except SearchServiceError as error:
         if error.code == "INVALID_REQUEST":
-            return json.dumps({"error": str(error), "query": query})
-        return json.dumps(
+            return _compact_json({"error": str(error), "query": query})
+        return _compact_json(
             {
                 "error": str(error),
                 "query": query,
                 "provider_errors": error.failures,
                 "suggestions": _build_failure_suggestions(error.failures),
-            },
-            indent=2,
+            }
         )
     except Exception as error:
-        return json.dumps({"error": str(error), "query": query})
+        return _compact_json({"error": str(error), "query": query})
 
 
 @mcp.tool
@@ -132,12 +116,12 @@ async def WebFetch(
     query: str | None = None,
     max_chars: int | None = None,
 ) -> str:
-    """Fetch and extract content from one URL or a batch of URLs.
+    """Fetch and extract clean text from one or more URLs.
 
     Args:
         url: HTTP(S) URL or list of URLs
-        query: Optional relevance query for configured fallback renderers
-        max_chars: Override the configured content truncation limit
+        query: Focus extraction on sections relevant to this query
+        max_chars: Character limit per URL (default 16000)
     """
     urls = url if isinstance(url, list) else [url]
     try:
@@ -146,25 +130,20 @@ async def WebFetch(
         if rendered:
             return rendered
         item = response.items[0]
-        return json.dumps({"error": item.error, "url": item.url})
+        return _compact_json({"error": item.error, "url": item.url})
     except FetchServiceError as error:
-        return json.dumps({"error": str(error), "url": urls[0] if urls else ""})
+        return _compact_json({"error": str(error), "url": urls[0] if urls else ""})
     except Exception as error:
-        return json.dumps({"error": str(error), "url": urls[0] if urls else ""})
+        return _compact_json({"error": str(error), "url": urls[0] if urls else ""})
 
 
-@mcp.tool
-async def WebSearchConfig(action: str = "status") -> str:
-    """Inspect or hot-reload Pivot Web Search plugin configuration.
-
-    Args:
-        action: status or reload
-    """
+@mcp.resource("pivot://config/status")
+async def config_status_resource() -> str:
+    """Current provider health, quota usage, proxy chain, and config sources."""
     try:
-        return json.dumps(await _config_service.execute(action), indent=2)
+        return _compact_json(await _config_service.execute("status"))
     except ConfigServiceError as error:
-        return json.dumps({"error": str(error), "action": action})
-
+        return _compact_json({"error": str(error), "action": "status"})
 
 if __name__ == "__main__":
-    mcp.run(transport="stdio")
+    mcp.run(transport="stdio", show_banner=False)

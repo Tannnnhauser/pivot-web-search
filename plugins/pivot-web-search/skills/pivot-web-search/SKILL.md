@@ -14,32 +14,25 @@ disable-model-invocation: true
 
 The server handles provider selection, failover, quota management, and result quality detection automatically. This guide covers power-user parameter combinations and troubleshooting.
 
-## mcp__pivot-web-search__WebSearch
+## WebSearch
 
 ### Parameter Combinations
 
 - **Time-sensitive queries**: Add `timelimit: "d"` (day), `"w"` (week), `"m"` (month), `"y"` (year). The server auto-detects common time-sensitive patterns, but explicit values always win.
-- **Deep research**: `provider: "tavily"`, `search_depth: "advanced"` — costs 2x Tavily credits.
-- **Google Search results**: `provider: "gemini"` — uses grounded search via Gemini 2.5 Flash (~15-20s).
-- **Tavily news with recency**: `topic: "news"`, `days: 3`
+- **News queries**: Set `news: true` (optionally combine with `timelimit: "d"` or `"w"`).
 - **Domain-filtered search**: `allowed_domains` / `blocked_domains` — auto-routes through Tavily for native support, post-filtered for other providers.
-- **Super mode**: `super_mode: true`, `max_results` caps at 20 (vs 10 in normal mode). Uses quota on all paid providers simultaneously.
-- **AI answer summary**: `include_answer: true` — Tavily generates an answer when it's the active provider.
+- **Super mode**: `super_mode: true`, `max_results` caps at 20 (vs 10 in normal mode). Queries all eligible providers in parallel.
+- **One-call search + page excerpts**: `include_content: true` — uses Brave LLM Context when available, or automatically fetches and query-focuses the top results locally for any provider.
 
-## mcp__pivot-web-search__WebFetch
+## WebFetch
 
-Pass `url` as a string or list of strings. Use the optional `query` parameter
-when a configured fallback renderer should focus extraction on a topic, and
-`max_chars` to override the configured output limit. The tool has no required
-`prompt` parameter; apply the user's request when interpreting returned content.
+Pass `url` as a string or list of strings. Pass `query` to focus extraction on the most relevant sections of long pages, and `max_chars` to override the default 16K character budget. Truncated responses list remaining section headings so you can re-fetch with a targeted `query`.
 
 ### Limitations
 
-- trafilatura fetches raw HTML — no JavaScript execution
+- trafilatura fetches raw HTML — no JavaScript execution unless `js_renderer` is configured
 - **Built-in SPA fallback**: When trafilatura returns empty, automatically tries `__NEXT_DATA__`, React Server Components (RSC), and `__NUXT_DATA__` extraction
-- When both fail, consider using `curl` for raw content (e.g., `raw.githubusercontent.com`)
-- Downloads capped at 10MB; content truncated at 100K chars
-
+- Downloads capped at 10MB; default output budget is 16K chars per URL (override with `max_chars` or focus with `query`)
 ## References
 
 For provider-specific API details:
@@ -60,4 +53,4 @@ For provider-specific API details:
 | Super mode too slow | Gemini is the bottleneck (~15-20s); other providers return in 1-3s |
 | Proxy cache stale | Delete `~/.cache/pivot-web-search-proxy-cache.json` or let self-healing fix it |
 | `max_results` capped | Normal mode caps at 10, super mode caps at 20 |
-| WebFetch returns truncated | Content >100K chars is truncated; use search snippets for overview |
+| WebFetch returns truncated | Default budget is 16K chars; pass `query` to focus on specific sections or raise `max_chars` |
