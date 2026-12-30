@@ -4,7 +4,7 @@
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-green.svg)](LICENSE)
-[![Tests: 358](https://img.shields.io/badge/tests-358%20offline-brightgreen.svg)]()
+[![Tests: 434](https://img.shields.io/badge/tests-434%20offline-brightgreen.svg)]()
 
 ## What Is This?
 
@@ -35,6 +35,7 @@ DuckDuckGo works with no API key; adding an API-backed provider (Tavily, Brave, 
 - **Super mode** — query all providers in parallel, dedupe by URL, rank by cross-provider agreement.
 - **Local page extraction** — full content via trafilatura, with Next.js/Nuxt.js SPA fallbacks and an optional JS renderer.
 - **Hot-reloadable config** — add/remove/reorder providers and proxies via YAML; changes apply on the next request.
+- **Custom LLM request bodies** — send ordinary JSON with explicit `{{$query}}` runtime markers; no vendor-specific request schema or Python subclass is required.
 - **Actionable diagnostics** — when everything fails, get per-provider failure reasons and suggestions, not a generic error.
 
 Single-provider search fails when an API is unavailable, rate-limited, blocked, or out of quota. Pivot routes each request across configured providers, keeps usable partial results, and exposes the same behavior through MCP, CLI, and adapter-friendly JSON.
@@ -237,8 +238,8 @@ providers:
   #   api_key_env: SERPER_API_KEY
   #   method: POST
   #   request_body:
-  #     q: "{{query}}"
-  #     num: "{{max_results}}"
+  #     q: "{{$query}}"
+  #     num: "{{$max_results}}"
   #   response_mapping:
   #     results_path: "organic"
   #     title: "title"
@@ -259,51 +260,61 @@ providers:
 
 ### LLM Search Providers (`type: llm_search`)
 
-For any model with built-in web search grounding (Perplexity Sonar Pro, OpenAI with `web_search`, SAP AI Core, etc.). These return an AI answer plus cited URLs. Configure via `~/.pivot-web-search/providers.yaml` (template at [`examples/providers.yaml`](examples/providers.yaml)).
+Configure the connection and put the API's ordinary JSON in `request_body`. Pivot substitutes reserved runtime markers and sends the resulting JSON; it does not define or interpret vendor fields. No format object, factory, or Python subclass is needed to customize a request body.
 
-**`chat_completions`** — any `/chat/completions`-compatible endpoint with built-in search:
-
-```yaml
-  - name: sonar-pro
-    type: llm_search
-    api_format: chat_completions
-    endpoint: "https://api.perplexity.ai/chat/completions"
-    model: sonar-pro
-    api_key_env: PERPLEXITY_API_KEY
-    timeout: 15
-```
-
-Response parsing tries, in order: `search_results` (Perplexity/Sonar), `annotations` with `type: url_citation` (OpenAI Chat Completions), then top-level `citations`.
-
-**`responses`** — OpenAI Responses API (`/responses`) with the `web_search` tool:
+This complete `~/.pivot-web-search/providers.yaml` example uses a local Gemini 4 gateway and keeps the fallback providers:
 
 ```yaml
-  - name: gpt-web-search
+providers:
+  - name: gemini-local
     type: llm_search
-    api_format: responses
-    endpoint: "https://api.openai.com/v1/responses"
-    model: gpt-4o
-    api_key_env: OPENAI_API_KEY
-    timeout: 45
-    search_tool: web_search
-    search_context_size: medium
+    priority: 10
+    timeout: 30
+    endpoint: "http://localhost:6655/gemini/v1beta/models/gemini-4-hydrogen:generateContent"
+    api_key_env: LOCAL_SAP_AI_CORE_PROXY_KEY
+    auth_style: bearer
+    api_format: gemini
+
+    request_body: {
+      "contents": [
+        {"role": "user", "parts": [{"text": "{{$query}}"}]}
+      ],
+      "generationConfig": {
+        "thinkingConfig": {"thinkingLevel": "LOW"}
+      },
+      "tools": [{"enterpriseWebSearch": {}}]
+    }
+
+  - name: tavily
+    type: tavily
+    api_key_env: TAVILY_API_KEY
+
+  - name: brave
+    type: brave
+    api_key_env: BRAVE_API_KEY
+
+  - name: ddg
+    type: ddg
 ```
 
-**Common fields:**
+`LOCAL_SAP_AI_CORE_PROXY_KEY` must be available in the runtime environment. Pivot sends it as a Bearer token; the configuration contains only the environment variable's name. The model is already specified in the URL, so it need not be repeated in `model`.
 
-| Field | Required | Description |
-|---|---|---|
-| `api_format` | No | `chat_completions` (default) or `responses` |
-| `endpoint` | Yes | Full URL to the API endpoint |
-| `model` | Yes | Model identifier |
-| `api_key_env` | Yes | Env var holding the API key (sent as Bearer token) |
-| `max_tokens` | No | Max response tokens (default: 500 / 4000 for responses) |
-| `timeout` | No | Request timeout in seconds (default: 30) |
-| `system_prompt` | No | System prompt (chat_completions only) |
-| `headers` | No | Additional request headers |
-| `web_search_options` | No | Extra search options (chat_completions only) |
+`auth_style` accepts `bearer` or `x-goog-api-key`, ignoring case and surrounding whitespace. Omitting it or setting it to YAML `null` uses the selected format's default. Unsupported values are rejected before HTTP and reported as unavailable by the provider health check.
 
-The `gemini` type is also LLM-search internally (Google Search grounding) but keeps `type: gemini` for backward compatibility and dual-key fallback.
+The fields inside `request_body` (`contents`, `parts`, `generationConfig`, `tools`, and so on) belong to Gemini, not Pivot. If the API changes its request fields, edit this JSON instead of adding platform parameters. `api_format: gemini` retains the existing Gemini response parsing for the answer, cited URLs, and snippets.
+
+#### Body and placeholder rules
+
+- `request_body` replaces the entire default body. Nothing is added or merged. It contains JSON data, not unparsed JSON text: use a YAML mapping or inline `{ ... }` for an object. YAML `request_body: |` produces a JSON string; Pivot does not parse that string into an object.
+- `{{$query}}` is the raw search input; `{{$max_results}}` is an integer; `{{$model}}` is the configured model, or an empty string when omitted. Optional whitespace, such as `{{ $query }}`, is accepted.
+- Only reserved markers expand. JSON keys, ordinary text, dollar amounts, and unprefixed expressions such as `{{query}}` remain literal. **Migrate old placeholders to the `$`-prefixed syntax; they are not compatibility aliases.**
+- A marker occupying the whole value preserves its type. Embedded markers become strings. Objects, arrays, numbers, booleans, and null values otherwise stay unchanged.
+- Values are inserted once, never recursively interpreted. Pivot serializes the rendered JSON, safely handling quotes, newlines, and Unicode in the input.
+- Unknown reserved variables stop the request before HTTP. Diagnostics name the variable, not the body or credentials. There are no expressions, loops, or scripts.
+
+`json_api` uses the same rules for POST `request_body` and GET `request_params`, additionally supporting `{{$api_key}}`; GET parameters are URL-encoded.
+
+Without `request_body`, the existing `chat_completions`, `responses`, or `gemini` preset builds its default request. Other native preset options and examples are in [`examples/providers.yaml`](examples/providers.yaml). A different response protocol still needs an appropriate response parser; changing the body alone does not change response parsing.
 
 ### `~/.pivot-web-search/proxies.yaml`
 
@@ -428,9 +439,9 @@ The Claude Code plugin payload lives under `plugins/pivot-web-search/`; the DSH 
 
 ```sh
 uv sync                                # install workspace + dev deps
-uv run pytest -m "not integration" -q  # 364 offline tests
+uv run pytest -m "not integration" -q  # 434 offline tests
 uv run pytest -m integration -vv       # 7 live network/API tests
-uv run pytest                          # all 371 Python tests
+uv run pytest                          # all 441 Python tests
 uv run python scripts/codex-plugin-smoke.py  # Codex install, skill discovery, cached MCP handshake
 npm --prefix integrations/deepseek-harness test
 (cd integrations/deepseek-harness && npm pack --dry-run)

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 import urllib.parse
 
 import httpx
@@ -12,6 +11,7 @@ from .. import quota
 from ..backends import search_brave, search_ddg, search_tavily
 from ..http_client import _get_client, _open_with_fallback
 from ..logging import log
+from ..request_templates import render_template
 from ..validation import _load_env_key
 from .base import SearchProvider, SearchResult
 
@@ -99,10 +99,11 @@ class BraveProvider(SearchProvider):
 
 
 class LlmSearchProvider(SearchProvider):
-    """Adapter for LLM-based search via OpenAI-compatible APIs.
+    """Shared search lifecycle for configured LLM APIs.
 
-    Supports api_format: chat_completions, responses, gemini.
-    Uses strategy pattern — format-specific logic is in llm_search_formats.py.
+    ``api_format`` selects the built-in request and response format. An optional
+    ``request_body`` replaces its default JSON body while retaining the endpoint,
+    response parsing, authentication and transport.
     """
     provider_type = "llm_search"
 
@@ -135,20 +136,47 @@ class LlmSearchProvider(SearchProvider):
             log(f"{self.name}: api_key_env set but key not found, skipping")
             return None
 
-        endpoint, headers, body = self._format.build_request(query, max_results, self.config)
-
-        if not endpoint:
-            log(f"{self.name}: no endpoint configured")
+        try:
+            endpoint, headers, body = self._build_request(query, max_results)
+            if not endpoint:
+                log(f"{self.name}: no endpoint configured")
+                return None
+            self._prepare_auth(api_key, headers)
+        except ValueError as e:
+            log(f"{self.name}: invalid request configuration: {e}")
             return None
 
-        self._prepare_auth(api_key, headers)
         return await self._execute_request(endpoint, headers, body, max_results)
 
+    def _build_request(self, query, max_results):
+        """Use the format's default request or replace its body with a template."""
+        if "request_body" not in self.config:
+            return self._format.build_request(query, max_results, self.config)
+
+        endpoint = self._format.resolve_endpoint(self.config)
+        headers = dict(self.config.get("headers", {}))
+        headers.setdefault("Content-Type", "application/json")
+        body = render_template(self.config["request_body"], {
+            "query": query,
+            "model": self.config.get("model", ""),
+            "max_results": max_results,
+        })
+        return endpoint, headers, json.dumps(body).encode("utf-8")
+
+    def _auth_style(self):
+        style = self.config.get("auth_style")
+        if style is None:
+            style = self._format.auth_style
+        style = str(style).strip().lower()
+        if style not in ("bearer", "x-goog-api-key"):
+            raise ValueError("Unsupported auth_style; expected bearer or x-goog-api-key")
+        return style
+
     def _prepare_auth(self, api_key, headers):
-        """Inject auth into headers based on the format's auth_style."""
+        """Inject auth using the configured style or the format's default."""
+        style = self._auth_style()
         if not api_key:
             return
-        style = getattr(self._format, "auth_style", "bearer")
         if style == "x-goog-api-key":
             headers["x-goog-api-key"] = api_key
         elif "Authorization" not in headers:
@@ -198,6 +226,10 @@ class LlmSearchProvider(SearchProvider):
         key = self._get_key()
         if self.config.get("api_key_env") and not key:
             return False, "no API key"
+        try:
+            self._auth_style()
+        except ValueError as e:
+            return False, str(e)
         return True, None
 
 
@@ -263,20 +295,6 @@ class JsonApiProvider(SearchProvider):
                 return None
         return obj
 
-    def _render_template(self, val, context):
-        """Replace {{key}} placeholders with context values."""
-        if isinstance(val, str):
-            def replacer(m):
-                k = m.group(1)
-                v = context.get(k, "")
-                return str(v) if v is not None else ""
-            return re.sub(r"\{\{(\w+)\}\}", replacer, val)
-        if isinstance(val, dict):
-            return {k: self._render_template(v, context) for k, v in val.items()}
-        if isinstance(val, list):
-            return [self._render_template(v, context) for v in val]
-        return val
-
     async def search(self, query, max_results=5, **kwargs):
         endpoint = self.config.get("endpoint")
         if not endpoint:
@@ -292,20 +310,20 @@ class JsonApiProvider(SearchProvider):
         if api_key and "Authorization" not in headers:
             headers["Authorization"] = f"Bearer {api_key}"
 
-        if method == "POST":
-            body_template = self.config.get("request_body", {"q": "{{query}}"})
-            body = self._render_template(body_template, ctx)
-            data = json.dumps(body).encode("utf-8")
-            if "Content-Type" not in headers:
-                headers["Content-Type"] = "application/json"
-        else:
-            data = None
-            params_template = self.config.get("request_params", {"q": "{{query}}", "num": "{{max_results}}"})
-            params = self._render_template(params_template, ctx)
-            qs = urllib.parse.urlencode(params) if isinstance(params, dict) else str(params)
-            endpoint = f"{endpoint}?{qs}"
-
         try:
+            if method == "POST":
+                body_template = self.config.get("request_body", {"q": "{{$query}}"})
+                body = render_template(body_template, ctx)
+                data = json.dumps(body).encode("utf-8")
+                if "Content-Type" not in headers:
+                    headers["Content-Type"] = "application/json"
+            else:
+                data = None
+                params_template = self.config.get("request_params", {"q": "{{$query}}", "num": "{{$max_results}}"})
+                params = render_template(params_template, ctx)
+                qs = urllib.parse.urlencode(params) if isinstance(params, dict) else str(params)
+                endpoint = f"{endpoint}?{qs}"
+
             resp = await _open_with_fallback(
                 method, endpoint, headers=headers, data=data, timeout=15)
             obj = resp.json()

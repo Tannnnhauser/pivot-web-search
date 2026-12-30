@@ -17,6 +17,8 @@
 #   timeout     (optional) Per-provider timeout in seconds. Type-based defaults apply.
 #   affinity    (optional) "general" (default) or "deep" (only used on explicit deep request)
 #   api_key_env (optional) Environment variable holding the API key
+#   auth_style  (optional, llm_search) bearer or x-goog-api-key; defaults to
+#               bearer for chat/responses, x-goog-api-key for Gemini
 
 providers:
   - name: tavily
@@ -53,6 +55,10 @@ providers:
   # ─── Generic JSON API (e.g. Serper, Google CSE) ──────────────────────
   # Multiple json_api instances allowed — each gets independent priority,
   # quota tracking, and circuit breaker state.
+  # request_body (POST) and request_params (GET) share llm_search reserved-marker
+  # rules: whole markers preserve types (max_results is an integer), embedded
+  # markers stringify, and unknown reserved variables fail before HTTP.
+  # json_api additionally supports {{$api_key}}; GET values are URL-encoded.
   # - name: serper
   #   type: json_api
   #   endpoint: "https://google.serper.dev/search"
@@ -61,8 +67,8 @@ providers:
   #   headers:
   #     Content-Type: application/json
   #   request_body:
-  #     q: "{{query}}"
-  #     num: "{{max_results}}"
+  #     q: "{{$query}}"
+  #     num: "{{$max_results}}"
   #   response_mapping:
   #     results_path: "organic"
   #     title: "title"
@@ -104,6 +110,39 @@ providers:
   #   timeout: 45
   #   search_tool: web_search
   #   search_context_size: medium
+
+  # ─── LLM Search via local native Gemini gateway ─────────────────────
+  # Full endpoint overrides gemini_url + model. Without request_body, Gemini
+  # uses google_search grounding, a prefixed query, and no generationConfig.
+  # request_body replaces the entire default JSON body, not merged into it.
+  # Reserved variables: {{$query}}, {{$model}}, {{$max_results}}; spaces allowed
+  # as in {{ $query }}. Whole markers retain types; embedded markers stringify.
+  # Object keys and ordinary values (query/model text, dollar amounts, {{query}})
+  # stay literal. Migrate old custom YAML tokens: unprefixed braces are not aliases.
+  # Values are inserted once, never interpreted recursively. Nested objects/lists
+  # remain ordinary JSON, serialized by the provider; unknown reserved variables
+  # fail the search before HTTP, with a diagnostic naming only the variable.
+  # Make LOCAL_SAP_AI_CORE_PROXY_KEY available in the runtime environment.
+  # auth_style: bearer sends its token as Authorization, not x-goog-api-key.
+  # Keep credentials out of YAML; api_key_env names the environment variable.
+  # - name: gemini-local
+  #   type: llm_search
+  #   api_format: gemini
+  #   endpoint: "http://localhost:6655/gemini/v1beta/models/gemini-4-hydrogen:generateContent"
+  #   api_key_env: LOCAL_SAP_AI_CORE_PROXY_KEY
+  #   auth_style: bearer
+  #   priority: 10
+  #   timeout: 30
+  #   request_body:
+  #     contents:
+  #       - role: user
+  #         parts:
+  #           - text: "{{$query}}"
+  #     generationConfig:
+  #       thinkingConfig:
+  #         thinkingLevel: LOW
+  #     tools:
+  #       - enterpriseWebSearch: {}
 
   # ─── Deep Research (opt-in only, never used in normal routing) ───────
   # - name: sonar-deep-research

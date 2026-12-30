@@ -17,15 +17,19 @@ DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 
 
 class LlmSearchFormat(ABC):
-    """Abstract base for LLM search request/response formats."""
+    """Internal request/response strategy selected by ``api_format``.
+
+    The provider shares authentication and transport, and can replace the default
+    request body while retaining this format's endpoint and response parsers.
+    """
 
     auth_style: str = "bearer"
 
     @abstractmethod
     def build_request(self, query, max_results, config) -> tuple[str, dict, bytes]:
-        """Build HTTP request components.
+        """Build default HTTP components as (url, headers, body_bytes).
 
-        Returns (url, headers, body_bytes).
+        Called only when the provider has no ``request_body`` template.
         """
 
     @abstractmethod
@@ -37,7 +41,10 @@ class LlmSearchFormat(ABC):
         """
 
     def resolve_endpoint(self, config) -> str:
-        """Return the request URL this format will use, or "" if not configurable."""
+        """Resolve the URL for templated requests and health checks.
+
+        Override when the format derives its URL rather than using ``endpoint``.
+        """
         return config.get("endpoint", "")
 
     def parse_error(self, status_code, body):
@@ -233,17 +240,18 @@ class GeminiFormat(LlmSearchFormat):
     auth_style = "x-goog-api-key"
 
     def resolve_endpoint(self, config):
+        if config.get("endpoint"):
+            return config["endpoint"]
         base_url = config.get("gemini_url", DEFAULT_GEMINI_URL)
         model = config.get("model", DEFAULT_GEMINI_MODEL)
         return f"{base_url}/{model}:generateContent"
 
     def build_request(self, query, max_results, config):
         endpoint = self.resolve_endpoint(config)
-
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json", **config.get("headers", {})}
 
         body = {
-            "contents": [{"parts": [{"text": f"Search the web for: {query}"}]}],
+            "contents": [{"role": "user", "parts": [{"text": f"Search the web for: {query}"}]}],
             "tools": [{"google_search": {}}],
         }
 

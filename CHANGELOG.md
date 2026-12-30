@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### JSON request bodies (1.5.0)
+- Support `request_body` on `llm_search` and `gemini` providers to replace the default payload with arbitrary vendor JSON, substituting dollar-prefixed runtime markers (`{{$query}}`, `{{$model}}`, `{{$max_results}}`) in one pass while keeping keys and ordinary JSON values literal.
+- Support full `endpoint` URLs and `auth_style: bearer` on Gemini-format `llm_search` providers for native Gemini-compatible gateways.
+- Normalize `auth_style` (`bearer` or `x-goog-api-key`) and reject unrecognized values explicitly.
+- **Breaking (custom YAML templates)**: Migrate runtime markers from `{{query}}` to `{{$query}}` across `llm_search` and `json_api` (`request_body` and `request_params`, including `{{$max_results}}` and `{{$api_key}}`); unprefixed braces stay literal and unknown `{{$...}}` markers fail before HTTP dispatch.
+
 ### Token efficiency and prompt-cache stability (1.4.0)
 - Keep MCP server instructions strictly static (`SERVER_INSTRUCTIONS`), disable FastMCP's startup banner, and serialize error/status JSON compactly so host KV prompt caches stay stable across reloads and sessions.
 - Remove the duplicate trailing `Sources:` list from Markdown search output and cap individual snippets at 320 characters.
