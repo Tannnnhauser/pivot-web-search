@@ -1,6 +1,7 @@
 """Tests for LlmSearchProvider and format strategies."""
 
 import json
+from copy import deepcopy
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -8,6 +9,7 @@ import pytest
 from pivot_web_search_mcp.llm_search_formats import (
     ChatCompletionsFormat,
     GeminiFormat,
+    LlmSearchFormat,
     ResponsesFormat,
 )
 from pivot_web_search_mcp.providers import LlmSearchProvider
@@ -306,11 +308,44 @@ class TestGeminiFormat:
     def test_build_request(self):
         config = {"model": "gemini-2.5-flash"}
         url, headers, body = self.fmt.build_request("test query", 5, config)
-        assert "gemini-2.5-flash:generateContent" in url
+        assert url == "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
         assert headers["Content-Type"] == "application/json"
         payload = json.loads(body)
+        assert payload["contents"][0]["role"] == "user"
         assert payload["contents"][0]["parts"][0]["text"] == "Search the web for: test query"
         assert payload["tools"] == [{"google_search": {}}]
+        assert "generationConfig" not in payload
+
+    def test_build_request_custom_base_url(self):
+        config = {"gemini_url": "https://gateway.example/v1beta/models", "model": "custom-model"}
+        url, _, _ = self.fmt.build_request("query", 5, config)
+        assert url == "https://gateway.example/v1beta/models/custom-model:generateContent"
+
+    def test_build_request_full_endpoint_and_header_precedence(self):
+        endpoint = "http://localhost:6655/gemini/v1beta/models/gemini-4-hydrogen:generateContent"
+        config = {
+            "endpoint": endpoint,
+            "gemini_url": "https://unused.example/v1beta/models",
+            "model": "unused-model",
+            "headers": {
+                "Content-Type": "application/vnd.gateway+json",
+                "X-Gateway-Region": "test-region",
+            },
+        }
+        url, headers, body = self.fmt.build_request("latest Gemini news", 5, config)
+        assert url == endpoint
+        assert headers == {
+            "Content-Type": "application/vnd.gateway+json",
+            "X-Gateway-Region": "test-region",
+        }
+        assert json.loads(body) == {
+            "contents": [{"role": "user", "parts": [{"text": "Search the web for: latest Gemini news"}]}],
+            "tools": [{"google_search": {}}],
+        }
+        assert config["headers"] == {
+            "Content-Type": "application/vnd.gateway+json",
+            "X-Gateway-Region": "test-region",
+        }
 
     def test_parse_response_with_grounding(self):
         obj = {
@@ -562,6 +597,63 @@ class TestGeminiProviderRefactored:
         assert result.answer == "Gemini says"
 
     @pytest.mark.asyncio
+    async def test_search_local_gateway(self):
+        endpoint = "http://localhost:6655/gemini/v1beta/models/gemini-4-hydrogen:generateContent"
+        provider = LlmSearchProvider("gemini-local", priority=10, config={
+            "api_format": "gemini",
+            "endpoint": endpoint,
+            "api_key_env": "LOCAL_SAP_AI_CORE_PROXY_KEY",
+            "auth_style": "bearer",
+            "request_body": {
+                "contents": [{"role": "user", "parts": [{"text": "{{$query}}"}]}],
+                "generationConfig": {"thinkingConfig": {"thinkingLevel": "LOW"}},
+                "tools": [{"enterpriseWebSearch": {}}],
+            },
+            "timeout": 30,
+        })
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "candidates": [{
+                "content": {"parts": [{"text": "Grounded gateway answer"}]},
+                "groundingMetadata": {
+                    "groundingChunks": [{"web": {"title": "Source", "uri": "https://source.example"}}],
+                    "groundingSupports": [{
+                        "segment": {"text": "Supporting source text"},
+                        "groundingChunkIndices": [0],
+                    }],
+                },
+            }],
+        }
+        with patch.dict("os.environ", {"LOCAL_SAP_AI_CORE_PROXY_KEY": "dummy-local-token"}):
+            with patch(_FETCH_PATH, new_callable=AsyncMock) as mock_fetch:
+                mock_fetch.return_value = mock_resp
+                result = await provider.search("latest Gemini news")
+
+        mock_fetch.assert_awaited_once()
+        request = mock_fetch.call_args
+        assert request.args == ("POST", endpoint)
+        assert request.kwargs["headers"] == {
+            "Content-Type": "application/json",
+            "Authorization": "Bearer dummy-local-token",
+        }
+        assert "x-goog-api-key" not in request.kwargs["headers"]
+        assert request.kwargs["timeout"] == 30
+        assert json.loads(request.kwargs["data"]) == {
+            "contents": [{"role": "user", "parts": [{"text": "latest Gemini news"}]}],
+            "tools": [{"enterpriseWebSearch": {}}],
+            "generationConfig": {"thinkingConfig": {"thinkingLevel": "LOW"}},
+        }
+        assert result is not None
+        assert result.provider == "gemini-local"
+        assert result.answer == "Grounded gateway answer"
+        assert result.results == [{
+            "title": "Source",
+            "url": "https://source.example",
+            "snippet": "Supporting source text",
+        }]
+
+    @pytest.mark.asyncio
     async def test_search_sets_goog_api_key_header(self):
         mock_resp = MagicMock()
         mock_resp.status_code = 200
@@ -598,6 +690,194 @@ class TestGeminiProviderRefactored:
                 result = await p.search("query")
 
         assert result is None
+
+
+# ---------------------------------------------------------------------------
+# Whole-body templates and injected formats
+# ---------------------------------------------------------------------------
+
+
+class TestLlmSearchTemplates:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("api_format,format_class", [
+        ("chat_completions", ChatCompletionsFormat),
+        ("responses", ResponsesFormat),
+        ("gemini", GeminiFormat),
+    ])
+    async def test_template_replaces_default_body_without_mutation(self, api_format, format_class):
+        responses = {
+            "chat_completions": {
+                "choices": [{"message": {"content": "Cited answer"}}],
+                "search_results": [{"title": "Source", "url": "https://source.example", "snippet": ""}],
+            },
+            "responses": {
+                "output": [{"type": "message", "content": [{
+                    "type": "output_text", "text": "Cited answer",
+                    "annotations": [{"type": "url_citation", "title": "Source", "url": "https://source.example"}],
+                }]}],
+            },
+            "gemini": {
+                "candidates": [{
+                    "content": {"parts": [{"text": "Cited answer"}]},
+                    "groundingMetadata": {
+                        "groundingChunks": [{"web": {"title": "Source", "uri": "https://source.example"}}],
+                    },
+                }],
+            },
+        }
+        template = {
+            "payload": {
+                "messages": [{"role": "user", "text": "{{ $query }}"}],
+                "model_id": "{{$model}}",
+                "limit": "{{$max_results}}",
+                "tag": "{{$model}} / {{$max_results}}: {{$query}}",
+                "query": "query",
+                "model": "model",
+                "{{$query}}": "{{query}}",
+                "literals": ["{{model}}", "{{ unknown_variable }}", "cost $12.50"],
+                "options": [{"nullable": None, "active": True}, 17],
+            },
+        }
+        original_template = deepcopy(template)
+        headers = {"Content-Type": "application/vnd.search+json", "X-Region": "eu"}
+        endpoint = "https://gateway.example/search"
+        provider = LlmSearchProvider("templated", config={
+            "api_format": api_format,
+            "endpoint": endpoint,
+            "model": "model-雪",
+            "headers": headers,
+            "request_body": template,
+            "timeout": 12,
+        })
+        mock_resp = MagicMock(status_code=200)
+        mock_resp.json.return_value = responses[api_format]
+        searches = [
+            ('quoted "雪" & café \\ path\nnext line {{$model}} {{$unknown_variable}} {{query}}', 2),
+            ("a different query 🌍", 3),
+        ]
+
+        with patch.object(format_class, "build_request", side_effect=AssertionError("default body must not be built")):
+            with patch(_FETCH_PATH, new_callable=AsyncMock, return_value=mock_resp) as mock_fetch:
+                for query, max_results in searches:
+                    result = await provider.search(query, max_results=max_results)
+                    assert result is not None
+                    assert result.provider == "templated"
+                    assert result.answer == "Cited answer"
+                    assert result.results == [{"title": "Source", "url": "https://source.example", "snippet": ""}]
+
+        assert mock_fetch.await_count == 2
+        for request, (query, max_results) in zip(mock_fetch.call_args_list, searches, strict=True):
+            assert request.args == ("POST", endpoint)
+            assert request.kwargs["headers"] == headers
+            assert request.kwargs["timeout"] == 12
+            assert json.loads(request.kwargs["data"]) == {
+                "payload": {
+                    "messages": [{"role": "user", "text": query}],
+                    "model_id": "model-雪",
+                    "limit": max_results,
+                    "tag": f"model-雪 / {max_results}: {query}",
+                    "query": "query",
+                    "model": "model",
+                    "{{$query}}": "{{query}}",
+                    "literals": ["{{model}}", "{{ unknown_variable }}", "cost $12.50"],
+                    "options": [{"nullable": None, "active": True}, 17],
+                },
+            }
+        assert template == original_template
+        assert headers == {"Content-Type": "application/vnd.search+json", "X-Region": "eu"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("api_format", ["chat_completions", "responses", "gemini"])
+    async def test_unknown_template_variable_skips_request_safely(self, api_format):
+        provider = LlmSearchProvider("templated", config={
+            "api_format": api_format,
+            "endpoint": "https://gateway.example/search",
+            "request_body": {"prompt": "private-template-secret {{$unknown_variable}}"},
+        })
+        with patch(_FETCH_PATH, new_callable=AsyncMock) as mock_fetch:
+            with patch("pivot_web_search_mcp.providers.adapters.log") as mock_log:
+                result = await provider.search("sensitive-user-query")
+
+        assert result is None
+        mock_fetch.assert_not_awaited()
+        messages = "\n".join(str(call.args[0]) for call in mock_log.call_args_list)
+        assert "unknown_variable" in messages
+        assert "private-template-secret" not in messages
+        assert "sensitive-user-query" not in messages
+
+
+class CatalogSearchFormat(LlmSearchFormat):
+    """A synchronous JSON search protocol with a nonstandard citation schema."""
+
+    def resolve_endpoint(self, config):
+        return f"{config['gateway_url']}/lookup"
+
+    def build_request(self, query, max_results, config):
+        headers = {"Content-Type": "application/json", **config.get("headers", {})}
+        body = {"prompt": query, "engine": config["model"], "limit": max_results}
+        return self.resolve_endpoint(config), headers, json.dumps(body).encode("utf-8")
+
+    def parse_response(self, obj, max_results, provider_name=""):
+        results = [
+            {"title": source["heading"], "url": source["link"], "snippet": source["excerpt"]}
+            for source in obj["sources"][:max_results]
+        ]
+        return results, obj["summary"]
+
+    def parse_error(self, status_code, body):
+        return body["failure"]["reason"]
+
+
+class TestInjectedLlmSearchFormat:
+    @pytest.mark.asyncio
+    async def test_custom_protocol_request_results_health_and_error(self):
+        provider = LlmSearchProvider("catalog", config={
+            "api_format": "not-a-registered-format",
+            "gateway_url": "https://catalog.example",
+            "model": "catalog-grounded",
+            "headers": {"X-Catalog": "public"},
+            "api_key_env": "TEST_CATALOG_KEY",
+            "timeout": 9,
+        }, request_format=CatalogSearchFormat())
+        success = MagicMock(status_code=200)
+        success.json.return_value = {
+            "summary": "Catalog answer",
+            "sources": [
+                {"heading": "Primary", "link": "https://primary.example", "excerpt": "Primary support"},
+                {"heading": "Other", "link": "https://other.example", "excerpt": "Other support"},
+            ],
+        }
+        failure = MagicMock(status_code=422)
+        failure.json.return_value = {"failure": {"reason": "catalog rejected query"}}
+
+        with patch.dict("os.environ", {"TEST_CATALOG_KEY": "dummy-catalog-token"}):
+            with patch(_FETCH_PATH, new_callable=AsyncMock, side_effect=[success, failure]) as mock_fetch:
+                assert await provider.health_check() == (True, None)
+                result = await provider.search('find "雪"', max_results=1)
+                with patch("pivot_web_search_mcp.providers.adapters.log") as mock_log:
+                    rejected = await provider.search("unsupported query", max_results=2)
+
+        assert result is not None
+        assert result.provider == "catalog"
+        assert result.answer == "Catalog answer"
+        assert result.results == [{
+            "title": "Primary", "url": "https://primary.example", "snippet": "Primary support",
+        }]
+        assert rejected is None
+        assert mock_fetch.await_count == 2
+        for request, query, limit in zip(
+            mock_fetch.call_args_list, ['find "雪"', "unsupported query"], [1, 2], strict=True,
+        ):
+            assert request.args == ("POST", "https://catalog.example/lookup")
+            assert request.kwargs["headers"] == {
+                "Content-Type": "application/json", "X-Catalog": "public",
+                "Authorization": "Bearer dummy-catalog-token",
+            }
+            assert request.kwargs["timeout"] == 9
+            assert json.loads(request.kwargs["data"]) == {
+                "prompt": query, "engine": "catalog-grounded", "limit": limit,
+            }
+        assert any("422: catalog rejected query" in call.args[0] for call in mock_log.call_args_list)
 
 
 # ---------------------------------------------------------------------------

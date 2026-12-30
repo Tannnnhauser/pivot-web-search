@@ -237,8 +237,8 @@ providers:
   #   api_key_env: SERPER_API_KEY
   #   method: POST
   #   request_body:
-  #     q: "{{query}}"
-  #     num: "{{max_results}}"
+  #     q: "{{$query}}"
+  #     num: "{{$max_results}}"
   #   response_mapping:
   #     results_path: "organic"
   #     title: "title"
@@ -289,21 +289,125 @@ Response parsing tries, in order: `search_results` (Perplexity/Sonar), `annotati
     search_context_size: medium
 ```
 
+**`gemini`** — native Gemini `generateContent` with search grounding. Its default body uses `role: user`, the prompt `Search the web for: <query>`, and `tools: [{google_search: {}}]`, with no `generationConfig`. Responses use Gemini grounding metadata for cited URLs.
+
+For a local Gemini gateway that requires a different body, use a whole-body template:
+
+```yaml
+  - name: gemini-local
+    type: llm_search
+    api_format: gemini
+    endpoint: "http://localhost:6655/gemini/v1beta/models/gemini-4-hydrogen:generateContent"
+    api_key_env: LOCAL_SAP_AI_CORE_PROXY_KEY
+    auth_style: bearer
+    priority: 10
+    timeout: 30
+    request_body:
+      contents:
+        - role: user
+          parts:
+            - text: "{{$query}}"
+      generationConfig:
+        thinkingConfig:
+          thinkingLevel: LOW
+      tools:
+        - enterpriseWebSearch: {}
+```
+
+This sends the raw query (no implicit prefix), `enterpriseWebSearch`, and `thinkingLevel: LOW` exactly as specified. A full `endpoint` takes precedence over `gemini_url` and `model`. Without it, the URL is built as `{gemini_url}/{model}:generateContent`, defaulting to `https://generativelanguage.googleapis.com/v1beta/models` and `gemini-2.5-flash`.
+
+For this local gateway, make `LOCAL_SAP_AI_CORE_PROXY_KEY` available in the runtime environment and set `auth_style: bearer`. Pivot sends that environment token as `Authorization: Bearer …` instead of Gemini's default `x-goog-api-key` header. Keep credentials out of YAML; `api_key_env` contains only the environment variable's name.
+
 **Common fields:**
 
 | Field | Required | Description |
 |---|---|---|
-| `api_format` | No | `chat_completions` (default) or `responses` |
-| `endpoint` | Yes | Full URL to the API endpoint |
-| `model` | Yes | Model identifier |
-| `api_key_env` | Yes | Env var holding the API key (sent as Bearer token) |
-| `max_tokens` | No | Max response tokens (default: 500 / 4000 for responses) |
+| `api_format` | No | `chat_completions` (default), `responses`, or `gemini` |
+| `endpoint` | Except Gemini | Full API URL; for Gemini, overrides URL construction from `gemini_url` and `model` |
+| `model` | Except Gemini | Model identifier; Gemini defaults to `gemini-2.5-flash` for URL construction. A full Gemini endpoint bypasses model-based URL construction |
+| `api_key_env` | No | Env var holding the API key; `auth_style` controls the header. Omit for unauthenticated endpoints |
+| `auth_style` | No | `bearer` sends `Authorization: Bearer …`; `x-goog-api-key` sends that API key header. Defaults to `bearer` for chat/responses and `x-goog-api-key` for Gemini |
+| `max_tokens` | No | Max response tokens for chat/responses (default: 500 / 4000 for responses) |
 | `timeout` | No | Request timeout in seconds (default: 30) |
 | `system_prompt` | No | System prompt (chat_completions only) |
-| `headers` | No | Additional request headers |
-| `web_search_options` | No | Extra search options (chat_completions only) |
+| `headers` | No | Request headers merged with the default `Content-Type: application/json`; explicit values take precedence |
+| `request_body` | No | JSON template replacing the entire format-generated body, not merged into it |
+| `web_search_options` | No | Extra search options (chat_completions only, without `request_body`) |
+| `search_tool` | No | Responses API search tool name (default: `web_search`, without `request_body`) |
+| `gemini_url` | No | Gemini base URL used only when `endpoint` is absent |
 
-The `gemini` type is also LLM-search internally (Google Search grounding) but keeps `type: gemini` for backward compatibility and dual-key fallback.
+The `gemini` type is also LLM-search internally but keeps `type: gemini` for backward compatibility and dual-key fallback. Use `type: llm_search` with `api_format: gemini` for a custom gateway with environment-backed authentication and an `auth_style` override when needed.
+
+#### Request templates
+
+Without `request_body`, the selected format builds its usual request unchanged. With it, Pivot renders only your template: no default messages, tools, model, or generation settings are added or merged. The format still determines the URL and parses the response; authentication, headers, timeouts, proxy fallback, rate-limit handling, and cited search results remain shared.
+
+Templates can contain arbitrary nested JSON objects and lists. Only reserved runtime markers of the form `{{$name}}` expand, with optional whitespace such as `{{ $query }}`. Available variables are `{{$query}}` (the raw string), `{{$model}}` (the configured model, or an empty string if omitted), and `{{$max_results}}` (an integer). Object keys are never expanded. Ordinary payload fields and values, including literal `query`/`model` text, dollar amounts, and unprefixed brace expressions such as `{{query}}`, stay literal. **Migrate existing custom YAML to the `$`-prefixed markers: old tokens no longer expand and are not aliases.**
+
+A marker occupying the whole value preserves its type, so `limit: "{{$max_results}}"` sends a JSON number. Embedded markers stringify, so `label: "Top {{$max_results}} for {{$query}}"` sends a string. Literal numbers, booleans, and null values stay unchanged. Variable values are inserted once, never interpreted recursively, even if the query contains markers. Pivot serializes the rendered body as JSON at the provider boundary, safely encoding quotes, newlines, and Unicode; templates are rendered afresh for every search without modification.
+
+An unknown reserved variable fails the provider search before any HTTP request is sent, returning no result so routing can try another provider. The diagnostic names only the unknown variable, not the template, query, or credentials. `json_api` uses the same marker and type rules in both `request_body` (POST) and `request_params` (GET), with the additional `{{$api_key}}` variable; GET values are URL-encoded.
+
+`llm_search` is a **JSON POST search provider with a synchronous cited response**, not a general-purpose arbitrary-HTTP or script runner. A request template changes the body, not the response protocol. Choose a built-in `api_format` when the response matches chat completions, Responses, or Gemini; for a genuinely new response protocol, inject a Python format object instead.
+
+#### Python integration: custom response protocol
+
+Subclass `LlmSearchFormat` and pass an instance via the keyword-only `request_format` argument. Injection bypasses `api_format` selection; it needs no global registry changes and cannot be loaded dynamically from YAML. This complete example targets a JSON endpoint whose response contains a `summary` and `sources` with `heading`, `link`, and `excerpt` fields:
+
+```python
+import asyncio
+import json
+
+from pivot_web_search_mcp.llm_search_formats import LlmSearchFormat
+from pivot_web_search_mcp.providers import LlmSearchProvider
+
+
+class CatalogSearchFormat(LlmSearchFormat):
+    def resolve_endpoint(self, config):
+        return f"{config['gateway_url']}/lookup"
+
+    def build_request(self, query, max_results, config):
+        headers = {"Content-Type": "application/json", **config.get("headers", {})}
+        body = {"prompt": query, "engine": config["model"], "limit": max_results}
+        return self.resolve_endpoint(config), headers, json.dumps(body).encode("utf-8")
+
+    def parse_response(self, obj, max_results, provider_name=""):
+        results = [
+            {"title": source["heading"], "url": source["link"], "snippet": source["excerpt"]}
+            for source in obj["sources"][:max_results]
+        ]
+        return results, obj["summary"]
+
+    def parse_error(self, status_code, body):
+        return body["failure"]["reason"]
+
+
+async def main():
+    provider = LlmSearchProvider(
+        "catalog",
+        config={
+            "gateway_url": "http://localhost:9988",
+            "model": "catalog-grounded",
+            "api_key_env": "CATALOG_SEARCH_API_KEY",
+            "timeout": 30,
+        },
+        request_format=CatalogSearchFormat(),
+    )
+    healthy, reason = await provider.health_check()
+    if not healthy:
+        raise RuntimeError(reason)
+    result = await provider.search("latest Python release", max_results=3)
+    if result is None:
+        raise RuntimeError("Catalog search returned no cited results")
+    print(result.answer)
+    for source in result.results:
+        print(f"{source['title']}: {source['url']} — {source['snippet']}")
+
+
+asyncio.run(main())
+```
+
+Supply `CATALOG_SEARCH_API_KEY` through the runtime environment when using this example. The provider supplies Bearer authentication by default, transport and error handling, and the usual `SearchResult`; the format supplies the request and response schema. An injected format also supports `request_body` when only its request shape needs overriding.
 
 ### `~/.pivot-web-search/proxies.yaml`
 
