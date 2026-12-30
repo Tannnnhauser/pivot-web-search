@@ -17,11 +17,10 @@ DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 
 
 class LlmSearchFormat(ABC):
-    """Extensible request/response strategy for ``LlmSearchProvider``.
+    """Internal request/response strategy selected by ``api_format``.
 
-    Subclasses can be injected directly into a provider without registration.
     The provider shares authentication and transport, and can replace the default
-    request body with a template while using this strategy's endpoint and parsers.
+    request body while retaining this format's endpoint and response parsers.
     """
 
     auth_style: str = "bearer"

@@ -10,7 +10,6 @@ import httpx
 from .. import quota
 from ..backends import search_brave, search_ddg, search_tavily
 from ..http_client import _get_client, _open_with_fallback
-from ..llm_search_formats import LlmSearchFormat
 from ..logging import log
 from ..request_templates import render_template
 from ..validation import _load_env_key
@@ -100,29 +99,24 @@ class BraveProvider(SearchProvider):
 
 
 class LlmSearchProvider(SearchProvider):
-    """Shared search lifecycle for configurable or injected LLM API formats.
+    """Shared search lifecycle for configured LLM APIs.
 
-    ``api_format`` selects a built-in strategy; Python callers can instead inject
-    a ``LlmSearchFormat`` instance. An optional ``request_body`` template replaces
-    the strategy's default JSON body while retaining its endpoint and parsers.
-    Authentication, transport and result handling are shared across formats.
+    ``api_format`` selects the built-in request and response format. An optional
+    ``request_body`` replaces its default JSON body while retaining the endpoint,
+    response parsing, authentication and transport.
     """
     provider_type = "llm_search"
 
-    def __init__(self, name, priority=100, enabled=True, config=None, *,
-                 request_format: LlmSearchFormat | None = None):
+    def __init__(self, name, priority=100, enabled=True, config=None):
         super().__init__(name, priority, enabled, config)
-        if request_format is not None:
-            self._format = request_format
-        else:
-            from ..llm_search_formats import FORMAT_REGISTRY
-            fmt_name = self.config.get("api_format", "chat_completions")
-            fmt_cls = FORMAT_REGISTRY.get(fmt_name)
-            if not fmt_cls:
-                log(f"{name}: unknown api_format '{fmt_name}', falling back to chat_completions")
-                from ..llm_search_formats import ChatCompletionsFormat
-                fmt_cls = ChatCompletionsFormat
-            self._format = fmt_cls()
+        from ..llm_search_formats import FORMAT_REGISTRY
+        fmt_name = self.config.get("api_format", "chat_completions")
+        fmt_cls = FORMAT_REGISTRY.get(fmt_name)
+        if not fmt_cls:
+            log(f"{name}: unknown api_format '{fmt_name}', falling back to chat_completions")
+            from ..llm_search_formats import ChatCompletionsFormat
+            fmt_cls = ChatCompletionsFormat
+        self._format = fmt_cls()
 
     def _get_key(self):
         env_var = self.config.get("api_key_env")
@@ -144,15 +138,14 @@ class LlmSearchProvider(SearchProvider):
 
         try:
             endpoint, headers, body = self._build_request(query, max_results)
+            if not endpoint:
+                log(f"{self.name}: no endpoint configured")
+                return None
+            self._prepare_auth(api_key, headers)
         except ValueError as e:
             log(f"{self.name}: invalid request configuration: {e}")
             return None
 
-        if not endpoint:
-            log(f"{self.name}: no endpoint configured")
-            return None
-
-        self._prepare_auth(api_key, headers)
         return await self._execute_request(endpoint, headers, body, max_results)
 
     def _build_request(self, query, max_results):
@@ -170,11 +163,20 @@ class LlmSearchProvider(SearchProvider):
         })
         return endpoint, headers, json.dumps(body).encode("utf-8")
 
+    def _auth_style(self):
+        style = self.config.get("auth_style")
+        if style is None:
+            style = self._format.auth_style
+        style = str(style).strip().lower()
+        if style not in ("bearer", "x-goog-api-key"):
+            raise ValueError("Unsupported auth_style; expected bearer or x-goog-api-key")
+        return style
+
     def _prepare_auth(self, api_key, headers):
         """Inject auth using the configured style or the format's default."""
+        style = self._auth_style()
         if not api_key:
             return
-        style = self.config.get("auth_style", getattr(self._format, "auth_style", "bearer"))
         if style == "x-goog-api-key":
             headers["x-goog-api-key"] = api_key
         elif "Authorization" not in headers:
@@ -224,6 +226,10 @@ class LlmSearchProvider(SearchProvider):
         key = self._get_key()
         if self.config.get("api_key_env") and not key:
             return False, "no API key"
+        try:
+            self._auth_style()
+        except ValueError as e:
+            return False, str(e)
         return True, None
 
 

@@ -9,7 +9,6 @@ import pytest
 from pivot_web_search_mcp.llm_search_formats import (
     ChatCompletionsFormat,
     GeminiFormat,
-    LlmSearchFormat,
     ResponsesFormat,
 )
 from pivot_web_search_mcp.providers import LlmSearchProvider
@@ -469,7 +468,10 @@ class TestLlmSearchProvider:
         assert result is None
 
     @pytest.mark.asyncio
-    async def test_search_adds_bearer_token(self):
+    @pytest.mark.parametrize("auth_config", [
+        {}, {"auth_style": None}, {"auth_style": "bearer"}, {"auth_style": " BeArEr "},
+    ])
+    async def test_search_adds_bearer_token(self, auth_config):
         mock_resp = MagicMock()
         mock_resp.status_code = 200
         mock_resp.json.return_value = {
@@ -482,6 +484,7 @@ class TestLlmSearchProvider:
             "endpoint": "https://api.example.com/v1",
             "model": "m",
             "api_key_env": "TEST_LLM_KEY",
+            **auth_config,
         })
 
         with patch.dict("os.environ", {"TEST_LLM_KEY": "sk-test123"}):
@@ -491,6 +494,34 @@ class TestLlmSearchProvider:
                 call_kwargs = mock_fetch.call_args
                 headers = call_kwargs.kwargs.get("headers") or call_kwargs[1].get("headers", {})
                 assert headers.get("Authorization") == "Bearer sk-test123"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("api_format", ["chat_completions", "gemini"])
+    @pytest.mark.parametrize("auth_style", [
+        "none", "x_goog_api_key", "api_key", "", " \t", True, "private-style-value",
+    ])
+    async def test_invalid_auth_style_rejects_before_http(self, api_format, auth_style):
+        provider = LlmSearchProvider("invalid-auth", config={
+            "api_format": api_format,
+            "endpoint": "https://gateway.example/search",
+            "api_key_env": "TEST_LLM_KEY",
+            "auth_style": auth_style,
+        })
+        with patch.dict("os.environ", {"TEST_LLM_KEY": "private-api-key"}):
+            with patch(_FETCH_PATH, new_callable=AsyncMock) as mock_fetch:
+                with patch("pivot_web_search_mcp.providers.adapters.log") as mock_log:
+                    healthy, reason = await provider.health_check()
+                    result = await provider.search("private-user-query")
+
+        assert not healthy
+        assert "Unsupported auth_style" in reason
+        assert result is None
+        mock_fetch.assert_not_awaited()
+        messages = "\n".join(str(call.args[0]) for call in mock_log.call_args_list)
+        assert "Unsupported auth_style" in messages
+        assert "private-api-key" not in messages
+        assert "private-user-query" not in messages
+        assert "private-style-value" not in messages
 
     @pytest.mark.asyncio
     async def test_health_check_no_endpoint(self):
@@ -654,7 +685,11 @@ class TestGeminiProviderRefactored:
         }]
 
     @pytest.mark.asyncio
-    async def test_search_sets_goog_api_key_header(self):
+    @pytest.mark.parametrize("auth_config", [
+        {}, {"auth_style": None}, {"auth_style": "x-goog-api-key"},
+        {"auth_style": "X-Goog-Api-Key"}, {"auth_style": " x-Goog-Api-Key "},
+    ])
+    async def test_search_sets_goog_api_key_header(self, auth_config):
         mock_resp = MagicMock()
         mock_resp.status_code = 200
         mock_resp.json.return_value = {
@@ -667,7 +702,7 @@ class TestGeminiProviderRefactored:
             }],
         }
 
-        p = _make_gemini()
+        p = _make_gemini(**auth_config)
         with patch.dict("os.environ", {"GEMINI_SEARCH_API_KEY": "my-key"}, clear=False):
             with patch(_FETCH_PATH, new_callable=AsyncMock) as mock_fetch:
                 mock_fetch.return_value = mock_resp
@@ -693,7 +728,7 @@ class TestGeminiProviderRefactored:
 
 
 # ---------------------------------------------------------------------------
-# Whole-body templates and injected formats
+# Whole-body request templates
 # ---------------------------------------------------------------------------
 
 
@@ -804,80 +839,6 @@ class TestLlmSearchTemplates:
         assert "unknown_variable" in messages
         assert "private-template-secret" not in messages
         assert "sensitive-user-query" not in messages
-
-
-class CatalogSearchFormat(LlmSearchFormat):
-    """A synchronous JSON search protocol with a nonstandard citation schema."""
-
-    def resolve_endpoint(self, config):
-        return f"{config['gateway_url']}/lookup"
-
-    def build_request(self, query, max_results, config):
-        headers = {"Content-Type": "application/json", **config.get("headers", {})}
-        body = {"prompt": query, "engine": config["model"], "limit": max_results}
-        return self.resolve_endpoint(config), headers, json.dumps(body).encode("utf-8")
-
-    def parse_response(self, obj, max_results, provider_name=""):
-        results = [
-            {"title": source["heading"], "url": source["link"], "snippet": source["excerpt"]}
-            for source in obj["sources"][:max_results]
-        ]
-        return results, obj["summary"]
-
-    def parse_error(self, status_code, body):
-        return body["failure"]["reason"]
-
-
-class TestInjectedLlmSearchFormat:
-    @pytest.mark.asyncio
-    async def test_custom_protocol_request_results_health_and_error(self):
-        provider = LlmSearchProvider("catalog", config={
-            "api_format": "not-a-registered-format",
-            "gateway_url": "https://catalog.example",
-            "model": "catalog-grounded",
-            "headers": {"X-Catalog": "public"},
-            "api_key_env": "TEST_CATALOG_KEY",
-            "timeout": 9,
-        }, request_format=CatalogSearchFormat())
-        success = MagicMock(status_code=200)
-        success.json.return_value = {
-            "summary": "Catalog answer",
-            "sources": [
-                {"heading": "Primary", "link": "https://primary.example", "excerpt": "Primary support"},
-                {"heading": "Other", "link": "https://other.example", "excerpt": "Other support"},
-            ],
-        }
-        failure = MagicMock(status_code=422)
-        failure.json.return_value = {"failure": {"reason": "catalog rejected query"}}
-
-        with patch.dict("os.environ", {"TEST_CATALOG_KEY": "dummy-catalog-token"}):
-            with patch(_FETCH_PATH, new_callable=AsyncMock, side_effect=[success, failure]) as mock_fetch:
-                assert await provider.health_check() == (True, None)
-                result = await provider.search('find "雪"', max_results=1)
-                with patch("pivot_web_search_mcp.providers.adapters.log") as mock_log:
-                    rejected = await provider.search("unsupported query", max_results=2)
-
-        assert result is not None
-        assert result.provider == "catalog"
-        assert result.answer == "Catalog answer"
-        assert result.results == [{
-            "title": "Primary", "url": "https://primary.example", "snippet": "Primary support",
-        }]
-        assert rejected is None
-        assert mock_fetch.await_count == 2
-        for request, query, limit in zip(
-            mock_fetch.call_args_list, ['find "雪"', "unsupported query"], [1, 2], strict=True,
-        ):
-            assert request.args == ("POST", "https://catalog.example/lookup")
-            assert request.kwargs["headers"] == {
-                "Content-Type": "application/json", "X-Catalog": "public",
-                "Authorization": "Bearer dummy-catalog-token",
-            }
-            assert request.kwargs["timeout"] == 9
-            assert json.loads(request.kwargs["data"]) == {
-                "prompt": query, "engine": "catalog-grounded", "limit": limit,
-            }
-        assert any("422: catalog rejected query" in call.args[0] for call in mock_log.call_args_list)
 
 
 # ---------------------------------------------------------------------------

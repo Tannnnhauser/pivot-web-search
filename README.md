@@ -4,7 +4,7 @@
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-green.svg)](LICENSE)
-[![Tests: 414](https://img.shields.io/badge/tests-414%20offline-brightgreen.svg)]()
+[![Tests: 434](https://img.shields.io/badge/tests-434%20offline-brightgreen.svg)]()
 
 ## What Is This?
 
@@ -299,11 +299,13 @@ providers:
 
 `LOCAL_SAP_AI_CORE_PROXY_KEY` must be available in the runtime environment. Pivot sends it as a Bearer token; the configuration contains only the environment variable's name. The model is already specified in the URL, so it need not be repeated in `model`.
 
+`auth_style` accepts `bearer` or `x-goog-api-key`, ignoring case and surrounding whitespace. Omitting it or setting it to YAML `null` uses the selected format's default. Unsupported values are rejected before HTTP and reported as unavailable by the provider health check.
+
 The fields inside `request_body` (`contents`, `parts`, `generationConfig`, `tools`, and so on) belong to Gemini, not Pivot. If the API changes its request fields, edit this JSON instead of adding platform parameters. `api_format: gemini` retains the existing Gemini response parsing for the answer, cited URLs, and snippets.
 
 #### Body and placeholder rules
 
-- `request_body` replaces the entire default body. Nothing is added or merged.
+- `request_body` replaces the entire default body. Nothing is added or merged. It contains JSON data, not unparsed JSON text: use a YAML mapping or inline `{ ... }` for an object. YAML `request_body: |` produces a JSON string; Pivot does not parse that string into an object.
 - `{{$query}}` is the raw search input; `{{$max_results}}` is an integer; `{{$model}}` is the configured model, or an empty string when omitted. Optional whitespace, such as `{{ $query }}`, is accepted.
 - Only reserved markers expand. JSON keys, ordinary text, dollar amounts, and unprefixed expressions such as `{{query}}` remain literal. **Migrate old placeholders to the `$`-prefixed syntax; they are not compatibility aliases.**
 - A marker occupying the whole value preserves its type. Embedded markers become strings. Objects, arrays, numbers, booleans, and null values otherwise stay unchanged.
@@ -437,9 +439,9 @@ The Claude Code plugin payload lives under `plugins/pivot-web-search/`; the DSH 
 
 ```sh
 uv sync                                # install workspace + dev deps
-uv run pytest -m "not integration" -q  # 414 offline tests
+uv run pytest -m "not integration" -q  # 434 offline tests
 uv run pytest -m integration -vv       # 7 live network/API tests
-uv run pytest                          # all 421 Python tests
+uv run pytest                          # all 441 Python tests
 uv run python scripts/codex-plugin-smoke.py  # Codex install, skill discovery, cached MCP handshake
 npm --prefix integrations/deepseek-harness test
 (cd integrations/deepseek-harness && npm pack --dry-run)
